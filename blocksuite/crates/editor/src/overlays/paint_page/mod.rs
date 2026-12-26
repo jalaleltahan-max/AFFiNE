@@ -112,6 +112,7 @@ impl Overlays {
         let mut elements = Vec::new();
 
         self.push_drag_source_feedback(scene, viewport, palette, now_ms, &mut elements);
+        self.push_gutter_handle(scene, viewport, palette, now_ms, cx, &mut elements);
 
         let hover_filled = palette
             .theme
@@ -761,15 +762,7 @@ impl Overlays {
             }
         }
 
-        self.push_handle_and_drag_layers(
-            scene,
-            viewport,
-            palette,
-            now_ms,
-            window,
-            cx,
-            &mut elements,
-        );
+        self.push_active_drag_layers(scene, viewport, palette, now_ms, &mut elements);
 
         (paint, elements)
     }

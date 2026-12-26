@@ -3,8 +3,8 @@
 //! Page-margin marquee selection (`PageDraggingArea`), and 2-phase ringless to-do burst.
 
 use ui::{
-    AnyElement, ClickEvent, Context, MouseButton, MouseDownEvent, SharedString, Window, canvas,
-    div, point, prelude::*, px, size,
+    AnyElement, ClickEvent, Context, MouseButton, MouseDownEvent, SharedString, canvas, div, point,
+    prelude::*, px, size,
 };
 
 use crate::{
@@ -130,6 +130,33 @@ pub(crate) fn drag_handle_stretch_geometry(
     (container, grabber)
 }
 
+/// Clips a drag-handle rect to the gutter outside `block_rect` in `direction`, keeping the full
+/// rect untouched on zero-gutter layouts where clipping would leave no reachable width.
+pub(crate) fn clip_drag_handle_to_gutter(
+    mut rect: FlowRect,
+    block_rect: FlowRect,
+    direction: ui::Direction,
+) -> FlowRect {
+    match direction {
+        ui::Direction::Ltr => {
+            let clipped_w = block_rect.x - rect.x;
+            if clipped_w > 0.0 && clipped_w < rect.w {
+                rect.w = clipped_w;
+            }
+        }
+        ui::Direction::Rtl => {
+            let orig_right = rect.right();
+            let clipped_x = rect.x.max(block_rect.right());
+            let clipped_w = orig_right - clipped_x;
+            if clipped_w > 0.0 && clipped_w < rect.w {
+                rect.x = clipped_x;
+                rect.w = clipped_w;
+            }
+        }
+    }
+    rect
+}
+
 /// Hit rect for `handle_hot`: full-block-height gutter strip for non-database blocks so horizontal
 /// entry from any part of a tall block hits immediately, while database blocks always keep their
 /// `24 px` header target so per-row left-gutter grips remain reachable in cold, hot, and shrinking
@@ -139,10 +166,16 @@ pub(crate) fn drag_handle_hit_rect(
     block: &crate::block_flow::FlowBlock,
 ) -> Option<FlowRect> {
     let target = effective_drag_handle_rect(scene, block)?;
-    if matches!(block.body.kind, FlowKind::Database) {
-        return Some(target);
-    }
-    Some(drag_handle_stretch_geometry(block, target, 0.0, true).0)
+    let hit = if matches!(block.body.kind, FlowKind::Database) {
+        target
+    } else {
+        drag_handle_stretch_geometry(block, target, 0.0, true).0
+    };
+    Some(clip_drag_handle_to_gutter(
+        hit,
+        block.rect(),
+        scene.direction,
+    ))
 }
 
 impl Overlays {
@@ -298,16 +331,17 @@ impl Overlays {
         }
     }
 
-    /// Paint the gutter drag handle (with 250 ms hover stretch), the `+` quick-insert button,
-    /// the 3 px drop indicator (100 ms transition, suppressed on no-op), the floating drag ghost,
-    /// and the Page-margin marquee selection box.
-    pub(super) fn push_handle_and_drag_layers<V: OverlayHost>(
+    /// Paint the gutter drag handle (with 250 ms hover stretch) and the `+` quick-insert button.
+    ///
+    /// Mounted before block controls so leading controls (`checkbox`, `toggle`) win hit-testing
+    /// and cursor priority on the 4 px overlap that narrow gutters create when `drag_handle_rect`
+    /// clamps to `DRAG_HANDLE_MIN_X`.
+    pub(super) fn push_gutter_handle<V: OverlayHost>(
         &self,
         scene: &OverlayScene<'_>,
         viewport: PageViewport,
         palette: &Palette,
         now_ms: f64,
-        _window: &mut Window,
         cx: &mut Context<V>,
         elements: &mut Vec<AnyElement>,
     ) {
@@ -379,36 +413,7 @@ impl Overlays {
                     palette.placeholder
                 };
 
-                let mut element = place(viewport.to_local(&container))
-                    .id("drag-handle")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |view, ev: &MouseDownEvent, window, cx| {
-                            view.dispatch_overlay(
-                                OverlayEvent::DragHandlePress {
-                                    block_id: block_id.clone(),
-                                    anchor: (f32::from(ev.position.x), f32::from(ev.position.y)),
-                                },
-                                window,
-                                cx,
-                            );
-                            cx.stop_propagation();
-                        }),
-                    );
-                element = if dragging {
-                    element.cursor_grabbing()
-                } else {
-                    element.cursor_grab()
-                };
-                if viewport.fully_visible(&container) {
-                    element = element
-                        .snapshot(
-                            ui::snap_id!("overlay.drag_handle"),
-                            Some(ui::snap_id!("{PAGE_SURFACE_ID}")),
-                        )
-                        .snapshot_focused(dragging)
-                        .snapshot_text(block.block_id.clone());
-                }
+                let hit_rect = clip_drag_handle_to_gutter(container, block.rect(), direction);
                 let grip = div()
                     .absolute()
                     .left(px(grabber.x - container.x))
@@ -417,10 +422,80 @@ impl Overlays {
                     .h(px(grabber.h))
                     .rounded(px(grabber_r))
                     .bg(grip_color);
-                elements.push(element.child(grip).into_any_element());
+                let on_press = cx.listener(move |view, ev: &MouseDownEvent, window, cx| {
+                    view.dispatch_overlay(
+                        OverlayEvent::DragHandlePress {
+                            block_id: block_id.clone(),
+                            anchor: (f32::from(ev.position.x), f32::from(ev.position.y)),
+                        },
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                });
+                let clipped = (hit_rect.x - container.x).abs() > 1e-3
+                    || (hit_rect.w - container.w).abs() > 1e-3;
+                let element = if clipped {
+                    let mut outer = place(viewport.to_local(&container));
+                    if viewport.fully_visible(&container) {
+                        outer = outer
+                            .snapshot(
+                                ui::snap_id!("overlay.drag_handle"),
+                                Some(ui::snap_id!("{PAGE_SURFACE_ID}")),
+                            )
+                            .snapshot_focused(dragging)
+                            .snapshot_text(block.block_id.clone());
+                    }
+                    let mut hit_layer = div()
+                        .id("drag-handle")
+                        .absolute()
+                        .left(px(hit_rect.x - container.x))
+                        .top(px(0.0))
+                        .w(px(hit_rect.w))
+                        .h(px(hit_rect.h))
+                        .on_mouse_down(MouseButton::Left, on_press);
+                    hit_layer = if dragging {
+                        hit_layer.cursor_grabbing()
+                    } else {
+                        hit_layer.cursor_grab()
+                    };
+                    outer.child(grip).child(hit_layer).into_any_element()
+                } else {
+                    let mut outer = place(viewport.to_local(&container))
+                        .id("drag-handle")
+                        .on_mouse_down(MouseButton::Left, on_press);
+                    outer = if dragging {
+                        outer.cursor_grabbing()
+                    } else {
+                        outer.cursor_grab()
+                    };
+                    if viewport.fully_visible(&container) {
+                        outer = outer
+                            .snapshot(
+                                ui::snap_id!("overlay.drag_handle"),
+                                Some(ui::snap_id!("{PAGE_SURFACE_ID}")),
+                            )
+                            .snapshot_focused(dragging)
+                            .snapshot_text(block.block_id.clone());
+                    }
+                    outer.child(grip).into_any_element()
+                };
+                elements.push(element);
             }
         }
+    }
 
+    /// Paint active drag-and-marquee layers above block controls: the 3 px drop indicator
+    /// (100 ms transition, suppressed on no-op), the floating drag ghost, and the Page-margin
+    /// marquee selection box.
+    pub(super) fn push_active_drag_layers(
+        &self,
+        scene: &OverlayScene<'_>,
+        viewport: PageViewport,
+        palette: &Palette,
+        now_ms: f64,
+        elements: &mut Vec<AnyElement>,
+    ) {
         // 3 px square-cornered drop indicator with 100 ms smooth transition; never painted on no-op.
         if let Some(slot) = self.tree_drop_target()
             && self.drag.as_ref().is_some_and(|d| {
@@ -968,6 +1043,190 @@ mod tests {
                         && (g1.y - expected_y).abs() < 1e-4,
                     "{direction:?} {id}: stretched grabber mismatch: got {g1:?}, expected y={expected_y} h={expected_h}",
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn drag_handle_hit_rect_clips_block_overlap_in_ltr_and_rtl() {
+        let todo = node(
+            "todo-1",
+            BlockContent::List {
+                kind: ListType::Todo,
+                text: text("Check narrow gutter hit rect"),
+                checked: false,
+                collapsed: false,
+                order: None,
+                numbered_index: None,
+                text_align: None,
+            },
+            Vec::new(),
+        );
+        let note = node(
+            "note",
+            BlockContent::Note {
+                display_mode: NoteDisplayMode::Both,
+                xywh: String::new(),
+                background: serde_json::Value::Null,
+                hidden: false,
+            },
+            vec![todo],
+        );
+        let snapshot = PageSnapshot {
+            doc_id: "doc:narrow-gutter".to_string(),
+            surface_ref_registration: Default::default(),
+            root: Some(node(
+                "page",
+                BlockContent::Page {
+                    title: text("Narrow gutter"),
+                },
+                vec![note],
+            )),
+            detached: Vec::new(),
+            lookup: Default::default(),
+        };
+
+        let platform = HeadlessPlatform::new(1280, 800, 1.0);
+        let app = Application::with_platform(platform).run_embedded(|cx| {
+            crate::register_bundled_fonts(cx).expect("register fonts");
+        });
+        let win = app
+            .update(|cx| {
+                cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| ui::EmptyView))
+            })
+            .expect("open window");
+        let (titles, images, local_collapsed) = (BTreeMap::new(), HashMap::new(), BTreeSet::new());
+
+        for direction in [Direction::Ltr, Direction::Rtl] {
+            for window_width in [500.0_f32, 1280.0_f32] {
+                let geometry = page_geometry(window_width);
+                let input = FlowInput {
+                    typography: Default::default(),
+                    snapshot: &snapshot,
+                    width: geometry.column_width,
+                    theme: crate::theme::PlaygroundTheme::Light,
+                    page_titles: &titles,
+                    images: &images,
+                    pdf_previews: None,
+                    doc_directory: None,
+                    equation_draft: None,
+                    env_rev: 0,
+                    direction,
+                    locale: ui_i18n::Locale::En,
+                    form_factor: FormFactor::Desktop,
+                    default_code_line_numbers: None,
+                    utc_offset_minutes: 0,
+                    utc_offset_at: None,
+                };
+                let layout = std::rc::Rc::new(app.update(|cx| {
+                    win.update(cx, |_, window, _| BlockFlow::new().layout(&input, window))
+                        .expect("layout")
+                }));
+                let scene = OverlayScene {
+                    snapshot: &snapshot,
+                    surface_ref_owner: None,
+                    layout: &layout,
+                    geometry,
+                    window: (window_width, 800.0),
+                    pane_origin: point(px(0.0), px(0.0)),
+                    bottom_inset: 0.0,
+                    bottom_toolbar_inset: 0.0,
+                    scroll_y: 0.0,
+                    direction,
+                    locale: ui_i18n::Locale::En,
+                    form_factor: FormFactor::Desktop,
+                    default_code_line_numbers: None,
+                    is_touch: false,
+                    focused_code_block: None,
+                    selected_code_block: None,
+                    selected_image_block: None,
+                    can_download_blobs: false,
+                    can_reload_attachment: false,
+                    selected_attachment_block: None,
+                    selected_bookmark_block: None,
+                    selected_callout_block: None,
+                    selected_latex_block: None,
+                    selected_embed_block: None,
+                    selection: None,
+                    selection_inside_callout: false,
+                    screen_transform: None,
+                    suppress_floating_format_buttons: false,
+                    page_readonly: false,
+                    local_collapsed: &local_collapsed,
+                    topbar_height: crate::TOPBAR_HEIGHT,
+                    audio_ui: None,
+                };
+                let block = layout.block("todo-1").expect("todo-1");
+                let rect = block.rect();
+                let hit = drag_handle_hit_rect(&scene, block).expect("hit rect");
+                let target = effective_drag_handle_rect(&scene, block).expect("target rect");
+                let (container, _) = drag_handle_stretch_geometry(block, target, 0.0, false);
+                let mounted_hit = clip_drag_handle_to_gutter(container, rect, direction);
+                let case = format!("{direction:?} at {window_width}px");
+                assert_eq!(
+                    (mounted_hit.x, mounted_hit.w),
+                    (hit.x, hit.w),
+                    "{case}: mounted press hit must match hover hit x/width"
+                );
+                match direction {
+                    Direction::Ltr => {
+                        assert!(
+                            hit.right() <= rect.x + 1e-4,
+                            "{case}: hit {hit:?} must not overlap block left {}",
+                            rect.x
+                        );
+                        assert!(
+                            hit.w >= 20.0 - 1e-4,
+                            "{case}: gutter hit width must stay reachable: {hit:?}"
+                        );
+                        assert!(
+                            !hit.contains(rect.x + 0.5, rect.y + 12.0),
+                            "{case}: checkbox left edge must not mark handle_hot"
+                        );
+                        assert!(
+                            hit.contains(hit.x + hit.w * 0.5, rect.y + 12.0),
+                            "{case}: gutter center must mark handle_hot"
+                        );
+                    }
+                    Direction::Rtl => {
+                        assert!(
+                            hit.x >= rect.right() - 1e-4,
+                            "{case}: hit {hit:?} must not overlap block right {}",
+                            rect.right()
+                        );
+                        assert!(
+                            hit.w >= 20.0 - 1e-4,
+                            "{case}: gutter hit width must stay reachable: {hit:?}"
+                        );
+                        assert!(
+                            !hit.contains(rect.right() - 0.5, rect.y + 12.0),
+                            "{case}: checkbox right edge must not mark handle_hot"
+                        );
+                        assert!(
+                            hit.contains(hit.x + hit.w * 0.5, rect.y + 12.0),
+                            "{case}: gutter center must mark handle_hot"
+                        );
+                    }
+                }
+
+                // Degenerate zero-gutter geometry keeps the unclipped 24 px hit rect reachable.
+                if (window_width - 500.0).abs() < 1e-3 {
+                    let degen_scene = OverlayScene {
+                        geometry: crate::block_flow::PageGeometry {
+                            column_x: 0.0,
+                            column_width: rect.w,
+                            ..geometry
+                        },
+                        window: (rect.w, 800.0),
+                        ..scene
+                    };
+                    let degen_hit =
+                        drag_handle_hit_rect(&degen_scene, block).expect("degenerate hit");
+                    assert_eq!(
+                        degen_hit.w, DRAG_HANDLE_SIZE,
+                        "{direction:?} degenerate zero-gutter must keep full 24 px hit width"
+                    );
+                }
             }
         }
     }

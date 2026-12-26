@@ -47,6 +47,8 @@ mod resize_handles_visual_parity;
 mod settings_visual_parity;
 mod sidebar_cross_drop_and_linked_tree;
 mod sign_in_parity;
+#[cfg(not(target_family = "wasm"))]
+mod split_pane_todo_hit;
 mod topbar_share_and_settings_parity;
 mod trash_confirm_and_tooltip_parity;
 mod workbench_i18n;
