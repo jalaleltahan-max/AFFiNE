@@ -6,7 +6,7 @@ use affine_i18n::Key;
 use affine_store::workspace_db::DocCustomPropertyInfoRow;
 use ui::{
     AnyElement, Context, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px, svg,
+    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
 };
 
 use super::{PageHeaderOverlay, PageHeaderOverlayKind};
@@ -14,17 +14,16 @@ use crate::{
     DesktopFlexExt, DesktopPalette,
     doc_store::SYSTEM_PROPERTIES,
     locale_format::PROPERTY_KINDS,
-    theme_color, theme_tokens_for,
     views_extra::{PageHeaderMenuScroll, render_page_header_property_editor},
+    widgets::menu_item::{
+        MENU_GAP, MENU_ICON_SIZE, MENU_PADDING, MENU_ROW_HEIGHT, MENU_SEPARATOR_HEIGHT,
+        MenuRowKind, menu_divider, menu_row_box, menu_row_icon, menu_surface,
+    },
     workbench::DesktopShellView,
 };
 
-/// `menuContent` min width and padding, and the min width of `menuHeader` and `propertyItem`.
-const MENU_MIN_WIDTH: f32 = 180.0;
-const MENU_PADDING: f32 = 8.0;
+/// Min width of `menuHeader` and `propertyItem`.
 const ITEM_MIN_WIDTH: f32 = 200.0;
-/// `menuItem`: 4 px padding around a 22 px line.
-const ITEM_HEIGHT: f32 = 30.0;
 /// Space that the menu keeps from the edges of the window.
 const MARGIN: f32 = 8.0;
 const ROOT: &str = "desktop.page_header.create_property";
@@ -64,19 +63,12 @@ pub(super) fn render(
 ) -> AnyElement {
     let items = create_items(shell, &overlay.doc_id);
     let locale = shell.state.locale();
-    let tokens = theme_tokens_for(shell.state.theme);
-    let color = |name, fallback| theme_color(tokens, name, fallback);
-    let text_secondary = color("--affine-v2-text-secondary", tokens.text_secondary);
-    let icon_primary = color("--affine-v2-icon-primary", tokens.text_secondary);
-    let icon_disable = color("--affine-v2-icon-disable", tokens.text_secondary);
-    let separator = color("--affine-v2-layer-insideBorder-border", tokens.border);
-    let background = color(
-        "--affine-v2-layer-background-overlayPanel",
-        tokens.background_primary,
-    );
 
-    let content_height =
-        MENU_PADDING * 2.0 + 38.0 + 4.0 + 8.0 + items.len() as f32 * (ITEM_HEIGHT + 4.0);
+    let content_height = MENU_PADDING * 2.0
+        + 38.0
+        + MENU_GAP
+        + MENU_SEPARATOR_HEIGHT
+        + items.len() as f32 * (MENU_ROW_HEIGHT + MENU_GAP);
     let height = content_height.min((vp_h - 2.0 * MARGIN).max(0.0));
     let width = ITEM_MIN_WIDTH + MENU_PADDING * 2.0 + 8.0 + 20.0 + 8.0;
     let left = overlay
@@ -99,32 +91,11 @@ pub(super) fn render(
         .text_size(px(12.0))
         .line_height(px(22.0))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(text_secondary)
+        .text_color(palette.text_secondary)
         .child(title);
-    let line = div()
-        .h(px(8.0))
-        .flex()
-        .flex_shrink(0.0)
-        .items_center()
-        .child(div().w_full().h(px(1.0)).bg(separator));
 
-    let mut menu = div()
-        .id(ROOT)
+    let mut menu = menu_surface(ROOT, shell.state.theme, palette)
         .track_focus(&shell.page_header_focus)
-        .min_w(px(MENU_MIN_WIDTH))
-        .p(px(MENU_PADDING))
-        .rounded(px(8.0))
-        .bg(background)
-        .shadow(crate::theme_shadow(
-            shell.state.theme,
-            "--affine-menu-shadow",
-        ))
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
-        .text_size(px(14.0))
-        .line_height(px(22.0))
-        .occlude()
         .on_key_down(cx.listener(|this, event: &ui::KeyDownEvent, window, cx| {
             if event.keystroke.key == "escape" {
                 this.close_page_header_overlay(window, cx);
@@ -133,67 +104,60 @@ pub(super) fn render(
             }
         }))
         .child(header)
-        .child(line);
+        .child(menu_divider(palette));
     for (kind, added) in items {
         let name = DesktopShellView::workspace_property_name(locale, kind).unwrap_or(kind);
         let icon = DesktopShellView::workspace_property_icon(kind);
         let (pane_id, tab_id, doc_id) = (overlay.pane_id, overlay.tab_id, overlay.doc_id.clone());
         let workspace = overlay.workspace_id.clone();
-        let hover = palette.hover_color;
-        let item = div()
-            .id(ElementId::from(SharedString::from(format!(
-                "{ROOT}.{kind}"
-            ))))
-            .snapshot(ui::snap_id!("{ROOT}.{kind}"), Some(ui::snap_id!("{ROOT}")))
-            .snapshot_text(name)
-            .flex()
-            .flex_shrink(0.0)
-            .items_center()
-            .gap(px(8.0))
-            .p(px(4.0))
-            .rounded(px(4.0))
-            .text_color(if added {
-                text_secondary
+        let row_kind = MenuRowKind::Normal.enabled(!added);
+        let item = menu_row_box(
+            ElementId::from(SharedString::from(format!("{ROOT}.{kind}"))),
+            row_kind,
+            palette,
+        )
+        .snapshot(ui::snap_id!("{ROOT}.{kind}"), Some(ui::snap_id!("{ROOT}")))
+        .snapshot_text(name)
+        .child(menu_row_icon(
+            icon.svg.as_bytes(),
+            MENU_ICON_SIZE,
+            if added {
+                palette.icon_disable
             } else {
-                palette.text_primary
-            })
-            .child(
-                svg()
-                    .data(icon.svg.as_bytes())
-                    .size(px(20.0))
-                    .flex_shrink(0.0)
-                    .text_color(if added { icon_disable } else { icon_primary }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w(px(ITEM_MIN_WIDTH))
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(name)
-                    .children(added.then(|| Key::SettingsWorkspaceAdded.t(locale))),
-            )
-            .when(!added, |item| {
-                item.cursor_pointer()
-                    .hover(move |style| style.bg(hover))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.state.store.active_workspace().id != workspace
-                            || this.is_pane_readonly(pane_id, tab_id, &doc_id)
-                        {
-                            this.close_page_header_overlay(window, cx);
-                            return;
-                        }
-                        if let Some(id) = this.create_page_header_property(name, kind, cx)
-                            && let Some(overlay) = &mut this.page_header_overlay
-                        {
-                            overlay.kind = PageHeaderOverlayKind::EditProperty(id.into());
-                        } else {
-                            this.close_page_header_overlay(window, cx);
-                        }
-                    }))
-            });
+                palette.icon_primary
+            },
+            "",
+            false,
+            palette,
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w(px(ITEM_MIN_WIDTH))
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(name)
+                .children(added.then(|| Key::SettingsWorkspaceAdded.t(locale))),
+        )
+        .when(!added, |item| {
+            item.on_click(cx.listener(move |this, _, window, cx| {
+                if this.state.store.active_workspace().id != workspace
+                    || this.is_pane_readonly(pane_id, tab_id, &doc_id)
+                {
+                    this.close_page_header_overlay(window, cx);
+                    return;
+                }
+                if let Some(id) = this.create_page_header_property(name, kind, cx)
+                    && let Some(overlay) = &mut this.page_header_overlay
+                {
+                    overlay.kind = PageHeaderOverlayKind::EditProperty(id.into());
+                } else {
+                    this.close_page_header_overlay(window, cx);
+                }
+            }))
+        });
         menu = menu.child(item);
     }
 

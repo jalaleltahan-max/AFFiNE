@@ -1726,15 +1726,23 @@ mod tests {
         assert!(shell.update(|_, window, _| field.is_focused(window)));
         assert!(!shell_focused(&shell));
 
-        // Each row keeps one line inside the panel, which keeps its width for short labels.
+        // Each row keeps one line inside the panel, which keeps its 0.27.5 Menu metrics.
         shell.press(tab, MouseButton::Right);
         let menu = shell.bounds("desktop.app_tabs.menu").expect("tab menu");
-        assert_eq!(menu.width, 200.0, "{menu:?}");
+        assert_eq!(
+            menu.width,
+            crate::widgets::menu_item::MENU_MIN_WIDTH,
+            "{menu:?}"
+        );
         for item in ["pin", "duplicate", "close", "close_others"] {
             let row = shell
                 .bounds(&format!("desktop.app_tabs.menu.{item}"))
                 .expect(item);
-            assert_eq!(row.height, 28.0, "{item}");
+            assert_eq!(
+                row.height,
+                crate::widgets::menu_item::MENU_ROW_HEIGHT,
+                "{item}"
+            );
             assert!(
                 row.x + row.width <= menu.x + menu.width,
                 "{item}: {row:?} {menu:?}"

@@ -12,11 +12,12 @@ use ui::{
 };
 use ui_i18n::Locale;
 
-use super::{button, button_with_fill, display_time, vertical_scroll};
+use super::{button_with_fill, display_time, vertical_scroll};
 use crate::{
     DesktopFlexExt as _, DesktopPalette, DesktopShellView,
     cloud::{DesktopCloudState, notifications::InboxAction},
     sidebar_tree::nav_row,
+    widgets::menu_item::{MenuRowKind, menu_row, menu_surface},
 };
 use entry::row;
 
@@ -441,60 +442,50 @@ impl RenderOnce for InboxMenu {
                 });
             });
         let menu = open.then(|| {
-            div()
-                .absolute()
-                .right(px(0.0))
-                .top(px(28.0))
-                .min_w(px(190.0))
-                .p(px(4.0))
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(palette.border)
-                .bg(palette.bg_elevated)
-                .shadow(crate::theme_shadow(
-                    self.shell.read(app).state.theme,
-                    "--affine-menu-shadow",
-                ))
-                .occlude()
-                .on_mouse_down_out(move |event, _, app| {
-                    if !bounds
-                        .get()
-                        .is_some_and(|area| area.contains(&event.position))
-                    {
-                        outside_shell.update(app, |shell, cx| {
-                            if std::mem::take(&mut shell.cloud.notifications.menu_open) {
-                                cx.notify();
-                            }
-                        });
-                    }
-                })
-                .child(
-                    button("notifications-read-all", "", palette, !busy)
-                        .rounded(px(4.0))
-                        .snapshot(
-                            ui::snap_id!("desktop.notifications.read_all"),
-                            Some(ui::snap_id!("{SNAPSHOT_ROOT}")),
-                        )
-                        .snapshot_text(self.label)
-                        .gap(px(8.0))
-                        .child(
-                            svg()
-                                .data(ui_tokens::icons::DELETE.svg.as_bytes())
-                                .size(px(16.0))
-                                .text_color(palette.text_secondary),
-                        )
-                        .child(self.label)
-                        .on_click(move |_, _, app| {
-                            self.shell.update(app, |shell, cx| {
-                                let inbox = &mut shell.cloud.notifications;
-                                if inbox.visible && !inbox.busy {
-                                    inbox.menu_open = false;
-                                    shell.run_inbox_action(InboxAction::ReadAll, cx);
-                                    cx.notify();
-                                }
-                            });
-                        }),
+            menu_surface(
+                "notifications-menu",
+                self.shell.read(app).state.theme,
+                palette,
+            )
+            .absolute()
+            .right(px(0.0))
+            .top(px(28.0))
+            .on_mouse_down_out(move |event, _, app| {
+                if !bounds
+                    .get()
+                    .is_some_and(|area| area.contains(&event.position))
+                {
+                    outside_shell.update(app, |shell, cx| {
+                        if std::mem::take(&mut shell.cloud.notifications.menu_open) {
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .child(
+                menu_row(
+                    "notifications-read-all",
+                    self.label,
+                    Some(ui_tokens::icons::DELETE.svg.as_bytes()),
+                    MenuRowKind::Normal.enabled(!busy),
+                    palette,
                 )
+                .snapshot(
+                    ui::snap_id!("desktop.notifications.read_all"),
+                    Some(ui::snap_id!("{SNAPSHOT_ROOT}")),
+                )
+                .snapshot_text(self.label)
+                .on_click(move |_, _, app| {
+                    self.shell.update(app, |shell, cx| {
+                        let inbox = &mut shell.cloud.notifications;
+                        if inbox.visible && !inbox.busy {
+                            inbox.menu_open = false;
+                            shell.run_inbox_action(InboxAction::ReadAll, cx);
+                            cx.notify();
+                        }
+                    });
+                }),
+            )
         });
         div().relative().child(trigger).children(menu)
     }

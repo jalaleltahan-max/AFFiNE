@@ -10,11 +10,9 @@ use ui::{
 use super::{DesktopPalette, DesktopShellView, SPLIT_BREAKPOINT, TabStripScroll};
 use crate::{
     motion::anchored_overlay::AnchoredOverlay,
-    widgets::menu_item::{menu_divider, menu_label, menu_surface_base},
+    widgets::menu_item::{MenuRowKind, menu_divider, menu_row, menu_surface},
 };
 
-const MENU_WIDTH: f32 = 200.0;
-const ROW_HEIGHT: f32 = 28.0;
 /// The space that the menu keeps from the edges of the window.
 const MARGIN: f32 = 8.0;
 
@@ -174,14 +172,12 @@ pub(super) fn render_tab_menu(
     }
     let groups = groups(shell, tab, f32::from(viewport.width) >= SPLIT_BREAKPOINT)?;
     let locale = shell.state.locale();
-    let mut panel = menu_surface_base("desktop.app_tabs.menu", shell.state.theme)
-        .p(px(4.0))
+    let mut panel = menu_surface("desktop.app_tabs.menu", shell.state.theme, palette)
         .snapshot(
             ui::snap_id!("desktop.app_tabs.menu"),
             Some(ui::snap_id!("desktop.shell.root")),
         )
         .track_focus(&focus)
-        .min_w(px(MENU_WIDTH))
         .overflow_hidden()
         .on_key_down({
             let (state, shell) = (state.clone(), shell_entity.clone());
@@ -201,24 +197,13 @@ pub(super) fn render_tab_menu(
             let label = label.t(locale);
             let (state, shell) = (state.clone(), shell_entity.clone());
             panel = panel.child(
-                div()
-                    .id(id)
+                menu_row(id, label, None, MenuRowKind::Normal, palette)
                     .snapshot(
                         ui::snap_id!("desktop.app_tabs.menu.{id}"),
                         Some(ui::snap_id!("desktop.app_tabs.menu")),
                     )
                     .snapshot_text(label)
-                    .h(px(ROW_HEIGHT))
-                    .flex_shrink(0.0)
-                    .flex()
-                    .items_center()
-                    .px(px(8.0))
-                    .rounded(px(4.0))
-                    .text_size(px(14.0))
-                    .text_color(palette.text_primary)
-                    .cursor_pointer()
                     .when(accepts_input, |el| el.tab_index(0))
-                    .hover(move |style| style.bg(palette.hover_color))
                     .focus_visible(move |style| style.bg(palette.hover_color))
                     .on_click(move |_, window, app| {
                         shell.update(app, |shell, cx| {
@@ -227,8 +212,7 @@ pub(super) fn render_tab_menu(
                             cx.notify();
                         });
                         close_menu(&state, &shell, window, app);
-                    })
-                    .child(menu_label(label)),
+                    }),
             );
         }
     }
