@@ -1,3 +1,5 @@
+use std::ops::ControlFlow;
+
 use blocksuite_playground_doc::{
     DocResult,
     read::TextAlign,
@@ -484,89 +486,49 @@ impl PlaygroundView {
                         && scope.holds(snap_ref, &root.id)
                 }
             };
-            let visible = self.flow.visible_nodes(snap_ref, &scope, show_title);
-            let Some(i) = visible.iter().position(|b| b.id == id) else {
+            use BlockContent::{List, Page, Paragraph};
+            let (mut found, mut adjacent) = (false, None);
+            let _ = self
+                .flow
+                .visit_visible_nodes(snap_ref, &scope, show_title, |node| {
+                    if found {
+                        adjacent = Some(node);
+                        return ControlFlow::Break(());
+                    }
+                    if node.id == id {
+                        found = true;
+                        if backwards {
+                            return ControlFlow::Break(());
+                        }
+                    } else if backwards {
+                        adjacent = Some(node);
+                    }
+                    ControlFlow::Continue(())
+                });
+            let Some(adjacent) = adjacent.filter(|_| found) else {
                 return Ok(());
             };
-            let adjacent = if backwards {
-                i.checked_sub(1).map(|idx| visible[idx])
-            } else {
-                visible.get(i + 1).copied()
-            };
-            let Some(adjacent) = adjacent else {
-                return Ok(());
-            };
-            let is_editable = |content: &BlockContent| {
-                matches!(
-                    content,
-                    BlockContent::Page { .. }
-                        | BlockContent::Paragraph { .. }
-                        | BlockContent::List { .. }
-                        | BlockContent::Code { .. }
-                )
-            };
-            let nesting = parent_of(snap_ref, &id).filter(|(p, _)| {
-                matches!(
-                    p.content,
-                    BlockContent::Paragraph { .. } | BlockContent::List { .. }
-                )
-            });
+            let nesting = parent_of(snap_ref, &id)
+                .is_some_and(|(p, _)| matches!(p.content, Paragraph { .. } | List { .. }));
             let mergeable = !code
-                && is_editable(&adjacent.content)
-                && !matches!(adjacent.content, BlockContent::Code { .. });
-            if backwards && !mergeable && nesting.is_some() {
+                && matches!(
+                    adjacent.content,
+                    Page { .. } | Paragraph { .. } | List { .. }
+                );
+            if backwards && !mergeable && nesting {
                 self.page_mut()?.dedent_block(&id, now)?
             } else if !mergeable {
-                let can_remove_empty = backwards
+                if code {
+                    return Ok(());
+                }
+                let remove_empty = (backwards
                     && text.is_empty()
-                    && parent_of(snap_ref, &id).is_some_and(|(p, _)| p.children.len() > 1);
+                    && parent_of(snap_ref, &id).is_some_and(|(p, _)| p.children.len() > 1))
+                .then_some(id.as_str());
                 let adjacent_id = adjacent.id.clone();
-                let adjacent_selectable = !matches!(
-                    adjacent.content,
-                    BlockContent::Paragraph { .. } | BlockContent::List { .. }
-                );
-                let next_focus = visible[..i]
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .chain(
-                        visible[i + 1..]
-                            .iter()
-                            .enumerate()
-                            .map(|(k, n)| (i + 1 + k, n)),
-                    )
-                    .find(|(_, b)| is_editable(&b.content))
-                    .map(|(next_i, next)| {
-                        DocPoint::new(
-                            &next.id,
-                            if next_i < i {
-                                text_content(next).unwrap_or("").encode_utf16().count() as u64
-                            } else {
-                                0
-                            },
-                        )
-                    });
                 snapshot.take();
-                let remove_empty = can_remove_empty.then_some(id.as_str());
-                if !code
-                    && self.try_select_adjacent_block(
-                        &adjacent_id,
-                        adjacent_selectable,
-                        remove_empty,
-                        w,
-                        cx,
-                    )
-                {
-                    return Ok(());
-                }
-                if !can_remove_empty {
-                    return Ok(());
-                }
-                let Some(next_focus) = next_focus else {
-                    return Ok(());
-                };
-                focus = next_focus;
-                self.page_mut()?.remove_lifting_children(&id, now)?
+                self.try_select_adjacent_block(&adjacent_id, true, remove_empty, w, cx);
+                return Ok(());
             } else {
                 let (target, source) = if backwards {
                     (&adjacent.id, &id)
@@ -1103,5 +1065,285 @@ mod tests {
             })
             .unwrap();
         });
+    }
+
+    #[test]
+    fn boundary_backspace_and_delete_merge_noop_or_select_adjacent_block() {
+        use crate::{PlaygroundMode, PlaygroundOptions, tests::open};
+
+        let para = |t: &str| BlockSpec::Paragraph {
+            paragraph_type: ParagraphType::Text,
+            text: t.into(),
+        };
+        let key = |k: &str| KeyDownEvent {
+            keystroke: ui::Keystroke {
+                modifiers: ui::Modifiers::default(),
+                key: k.into(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+        let open_doc = |mode: PlaygroundMode, container: &'static str, with_code: bool| {
+            let session = open(
+                1000,
+                800,
+                PlaygroundOptions {
+                    hide_chrome: true,
+                    ..Default::default()
+                },
+            );
+            let mut state = DocState::new("boundary-delete", 95).unwrap();
+            state
+                .workspace
+                .create_page(HOME_PAGE_ID, "Title", 1)
+                .unwrap();
+            let page = state.workspace.page_mut(HOME_PAGE_ID).unwrap();
+            page.add_block(
+                "page",
+                BlockSpec::Page {
+                    title: "Title".into(),
+                },
+                None,
+                None,
+                2,
+            )
+            .unwrap();
+            page.add_block("surface", BlockSpec::Surface, Some("page"), None, 2)
+                .unwrap();
+            page.add_block(
+                "note",
+                BlockSpec::Note {
+                    xywh: Some("[40,60,520,420]".into()),
+                },
+                Some("page"),
+                None,
+                2,
+            )
+            .unwrap();
+            if container == "et" {
+                page.add_block(
+                    "et",
+                    BlockSpec::EdgelessText {
+                        xywh: Some("[40,600,300,200]".into()),
+                    },
+                    Some("surface"),
+                    None,
+                    2,
+                )
+                .unwrap();
+                page.add_block("n", para("in note"), Some("note"), None, 2)
+                    .unwrap();
+            }
+            page.add_block("p", para("alpha"), Some(container), None, 2)
+                .unwrap();
+            if with_code {
+                page.add_block(
+                    "code",
+                    BlockSpec::Code {
+                        text: "fn ".into(),
+                        language: None,
+                        caption: String::new(),
+                    },
+                    Some(container),
+                    None,
+                    2,
+                )
+                .unwrap();
+            }
+            page.add_block("q", para("omega"), Some(container), None, 2)
+                .unwrap();
+            page.add_block("z", para("last"), Some(container), None, 2)
+                .unwrap();
+            page.stop_capturing().unwrap();
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |v, _, cx| {
+                        v.set_document(state, cx);
+                        if mode == PlaygroundMode::Edgeless {
+                            v.set_mode_immediate(mode, cx);
+                            v.set_edgeless_camera(-100.0, -100.0, 0.8, cx);
+                        }
+                    })
+                    .unwrap();
+            });
+            session.frame();
+            if mode == PlaygroundMode::Edgeless {
+                session.app.update(|cx| {
+                    session
+                        .window
+                        .update(cx, |v, w, cx| {
+                            assert!(v.edgeless_begin_inline_edit(container, w, cx));
+                        })
+                        .unwrap();
+                });
+                session.frame();
+            }
+            session
+        };
+        let texts = |session: &crate::tests::Session, container: &str| -> String {
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |v, _, _| {
+                        let snap = v.page_snapshot().unwrap();
+                        snap.block(container)
+                            .unwrap()
+                            .children
+                            .iter()
+                            .map(|n| text_content(n).unwrap_or_default())
+                            .collect::<Vec<_>>()
+                            .join("|")
+                    })
+                    .unwrap()
+            })
+        };
+
+        for (name, mode, container, with_code, action, start, want_text, want_focus) in [
+            (
+                "backspace merge",
+                PlaygroundMode::Page,
+                "note",
+                false,
+                "backspace",
+                ("q", 0),
+                "alphaomega|last",
+                ("p", 5),
+            ),
+            (
+                "delete merge",
+                PlaygroundMode::Page,
+                "note",
+                false,
+                "delete",
+                ("p", 5),
+                "alphaomega|last",
+                ("p", 5),
+            ),
+            (
+                "backspace at first block without title is no-op",
+                PlaygroundMode::Edgeless,
+                "et",
+                false,
+                "backspace",
+                ("p", 0),
+                "alpha|omega|last",
+                ("p", 0),
+            ),
+            (
+                "delete at last block is no-op",
+                PlaygroundMode::Edgeless,
+                "et",
+                false,
+                "delete",
+                ("z", 4),
+                "alpha|omega|last",
+                ("z", 4),
+            ),
+            (
+                "delete at end of code block is no-op",
+                PlaygroundMode::Page,
+                "note",
+                true,
+                "delete",
+                ("code", 3),
+                "alpha|fn |omega|last",
+                ("code", 3),
+            ),
+        ] {
+            let session = open_doc(mode, container, with_code);
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |v, w, cx| {
+                        v.change_selection(
+                            DocumentSelection::caret(DocPoint::new(start.0, start.1)),
+                            w,
+                            cx,
+                        );
+                        v.editor_key_down(&key(action), w, cx);
+                        let focus = &v.editor.selection.as_ref().unwrap().focus;
+                        assert_eq!(
+                            (focus.block_id.as_str(), focus.offset()),
+                            want_focus,
+                            "{name}"
+                        );
+                    })
+                    .unwrap();
+            });
+            assert_eq!(texts(&session, container), want_text, "{name}");
+        }
+
+        // Empty paragraph after an unmergeable divider removes the empty paragraph and selects
+        // the adjacent divider in both Page (with title) and Edgeless (without title) layouts.
+        for (name, mode, container, remove_p) in [
+            (
+                "page with title before divider",
+                PlaygroundMode::Page,
+                "note",
+                false,
+            ),
+            (
+                "edgeless without title before divider",
+                PlaygroundMode::Edgeless,
+                "et",
+                true,
+            ),
+        ] {
+            let session = open_doc(mode, container, false);
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |v, _, cx| {
+                        v.edit_document(cx, |state| {
+                            let page = state.workspace.page_mut(HOME_PAGE_ID).unwrap();
+                            let div_slot = if remove_p {
+                                page.delete_block_subtree(container, "p", 5).unwrap();
+                                0
+                            } else {
+                                1
+                            };
+                            page.add_block(
+                                "div",
+                                BlockSpec::Divider,
+                                Some(container),
+                                Some(div_slot),
+                                5,
+                            )
+                            .unwrap();
+                            page.add_block(
+                                "empty-p",
+                                para(""),
+                                Some(container),
+                                Some(div_slot + 1),
+                                5,
+                            )
+                            .unwrap();
+                        });
+                    })
+                    .unwrap();
+            });
+            session.frame();
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |v, w, cx| {
+                        v.change_selection(
+                            DocumentSelection::caret(DocPoint::new("empty-p", 0)),
+                            w,
+                            cx,
+                        );
+                        v.editor_key_down(&key("backspace"), w, cx);
+                        assert!(
+                            v.page_snapshot().unwrap().block("empty-p").is_none(),
+                            "{name}"
+                        );
+                        assert_eq!(v.editor.block_selection, vec!["div".to_string()], "{name}");
+                        assert!(v.editor.selection.is_none(), "{name}");
+                    })
+                    .unwrap();
+            });
+        }
     }
 }
