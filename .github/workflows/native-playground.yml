@@ -482,7 +482,8 @@ jobs:
             t_opt=$(date +%s)
             # Run -Oz once to save CI time. Check the result against the same 5 MiB Brotli budget.
             # The function order needs the name section of the input. Do not strip names before this command.
-            wasm-opt -Oz --reorder-functions-by-name --strip-debug --strip-producers \
+            # Limit one-caller inlining to 50 ops so functions stay small for Brotli and V8.
+            wasm-opt -Oz -ocimfs 50 --reorder-functions-by-name --strip-debug --strip-producers \
               --enable-bulk-memory --enable-nontrapping-float-to-int \
               --enable-sign-ext --enable-mutable-globals --enable-simd \
               "$raw" -o "$opt"
@@ -867,7 +868,8 @@ jobs:
           opt="$desktop_pkg/affine_desktop_bg.opt.wasm"
           # Run -Oz once to save CI time. Check the result against the same 5 MiB Brotli budget.
           # The function order needs the name section of the input. Do not strip names before this command.
-          wasm-opt -Oz --reorder-functions-by-name --strip-debug --strip-producers \
+          # Limit one-caller inlining to 50 ops so functions stay small for Brotli and V8.
+          wasm-opt -Oz -ocimfs 50 --reorder-functions-by-name --strip-debug --strip-producers \
             --enable-bulk-memory --enable-nontrapping-float-to-int \
             --enable-sign-ext --enable-mutable-globals --enable-simd \
             "$raw" -o "$opt"
