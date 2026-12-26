@@ -204,12 +204,28 @@ fn cross_block_ime_remote_reparent_order_reversal_preserves_middle_block_and_pre
 
 #[test]
 fn explicit_composing_region_under_backward_cross_block_selection_survives_remote_edit() {
-    let cases: [(&str, &str, Range<usize>, Option<&str>, &str); 3] = [
-        ("unmark-prefix", "al", 0..2, None, "alpha"),
-        ("unmark-word", "alpha", 0..5, None, "alpha"),
-        ("commit-replace", "al", 0..2, Some("你"), "你pha"),
+    let cases: [(&str, &str, Range<usize>, bool, Option<&str>, &str); 5] = [
+        ("insert-z/unmark-prefix", "al", 0..2, false, None, "alpha"),
+        ("insert-z/unmark-word", "alpha", 0..5, false, None, "alpha"),
+        (
+            "insert-z/commit-replace",
+            "al",
+            0..2,
+            false,
+            Some("你"),
+            "你pha",
+        ),
+        ("delete-q/unmark-prefix", "al", 0..2, true, None, "alpha"),
+        (
+            "delete-q/commit-replace",
+            "al",
+            0..2,
+            true,
+            Some("你"),
+            "你pha",
+        ),
     ];
-    for (name, mark_text, mark_range, commit_text, expected_p) in cases {
+    for (name, mark_text, mark_range, delete_q, commit_text, expected_p) in cases {
         let (doc, parent_id) = reparent_doc(Container::Page);
         let view = Headless::open(doc);
 
@@ -219,8 +235,13 @@ fn explicit_composing_region_under_backward_cross_block_selection_survives_remot
         apply(&view, &Step::Mark(mark_text, Some(mark_range), Some(2..2)));
         view.frame();
 
-        // Unrelated peer edit in `z` must not collapse `pre.replacement` to a caret.
-        apply(&view, &Step::RemoteInsert("z", 0, "!"));
+        if delete_q {
+            // Peer deletes `q`, which is outside `pre.replacement` (`p:0..2`).
+            apply(&view, &Step::RemoteDelete("q"));
+        } else {
+            // Unrelated peer edit in `z` must not collapse `pre.replacement` to a caret.
+            apply(&view, &Step::RemoteInsert("z", 0, "!"));
+        }
         view.frame();
 
         match commit_text {
@@ -230,15 +251,124 @@ fn explicit_composing_region_under_backward_cross_block_selection_survives_remot
         view.frame();
 
         let (ids, texts) = view.run(|v, _, _| child_order_and_texts(v, parent_id));
-        assert_eq!(ids, vec!["p", "q", "z"], "{name}: block order");
+        if delete_q {
+            assert_eq!(ids, vec!["p", "z"], "{name}: block order");
+            assert_eq!(
+                texts,
+                vec![("p".into(), expected_p.into()), ("z".into(), "last".into())],
+                "{name}: committed texts"
+            );
+        } else {
+            assert_eq!(ids, vec!["p", "q", "z"], "{name}: block order");
+            assert_eq!(
+                texts,
+                vec![
+                    ("p".into(), expected_p.into()),
+                    ("q".into(), "omega".into()),
+                    ("z".into(), "!last".into()),
+                ],
+                "{name}: committed texts"
+            );
+        }
+    }
+}
+
+#[test]
+fn drag_handle_start_commits_active_preedit() {
+    use crate::overlays::OverlayEvent;
+
+    let events: [(&str, OverlayEvent); 2] = [
+        ("drag-start", OverlayEvent::DragStart("p".into())),
+        (
+            "drag-handle-press",
+            OverlayEvent::DragHandlePress {
+                block_id: "p".into(),
+                anchor: (10.0, 10.0),
+            },
+        ),
+    ];
+    for (name, event) in events {
+        let (doc, parent_id) = reparent_doc(Container::Page);
+        let view = Headless::open(doc);
+
+        apply(&view, &Step::Caret("p", 2));
+        apply(&view, &Step::Mark("n", None, None));
+        view.frame();
+
+        view.run(|v, w, cx| v.dispatch_overlay(event, w, cx));
+        view.frame();
+
+        let (preedit_active, dragged_block, texts) = view.run(|v, _, _| {
+            (
+                v.editor.preedit.is_some(),
+                v.overlays.dragged_block().map(str::to_owned),
+                child_order_and_texts(v, parent_id).1,
+            )
+        });
+        assert!(
+            !preedit_active,
+            "{name}: active preedit must commit on drag"
+        );
+        assert_eq!(
+            dragged_block.as_deref(),
+            Some("p"),
+            "{name}: surviving block starts drag"
+        );
         assert_eq!(
             texts,
             vec![
-                ("p".into(), expected_p.into()),
+                ("p".into(), "alnpha".into()),
                 ("q".into(), "omega".into()),
-                ("z".into(), "!last".into()),
+                ("z".into(), "last".into()),
             ],
-            "{name}: committed texts"
+            "{name}: committed text before drag"
+        );
+    }
+
+    let cross_block_events: [(&str, OverlayEvent); 2] = [
+        (
+            "cross-block/drag-start",
+            OverlayEvent::DragStart("q".into()),
+        ),
+        (
+            "cross-block/drag-handle-press",
+            OverlayEvent::DragHandlePress {
+                block_id: "q".into(),
+                anchor: (10.0, 10.0),
+            },
+        ),
+    ];
+    for (name, event) in cross_block_events {
+        let (doc, parent_id) = reparent_doc(Container::Page);
+        let view = Headless::open(doc);
+
+        apply(&view, &Step::Select(("p", 2), ("q", 2)));
+        apply(&view, &Step::Mark("n", None, None));
+        view.frame();
+
+        view.run(|v, w, cx| v.dispatch_overlay(event, w, cx));
+        view.frame();
+
+        let (preedit_active, dragged_block, (ids, texts)) = view.run(|v, _, _| {
+            (
+                v.editor.preedit.is_some(),
+                v.overlays.dragged_block().map(str::to_owned),
+                child_order_and_texts(v, parent_id),
+            )
+        });
+        assert!(
+            !preedit_active,
+            "{name}: cross-block preedit must commit on drag"
+        );
+        assert_eq!(
+            dragged_block, None,
+            "{name}: merged-away block must not start a ghost drag"
+        );
+        assert_eq!(ids, vec!["p", "z"], "{name}: merged block order");
+        assert_eq!(
+            texts,
+            vec![("p".into(), "alnega".into()), ("z".into(), "last".into())],
+            "{name}: committed cross-block text"
         );
     }
 }

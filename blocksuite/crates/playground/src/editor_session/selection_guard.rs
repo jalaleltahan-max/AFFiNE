@@ -58,14 +58,10 @@ impl PlaygroundView {
         w: Option<&mut Window>,
         cx: &mut ui::Context<Self>,
     ) {
-        let endpoint_bounds = self.editor.selection.as_ref().and_then(|sel| {
-            let snap = self.snapshot.as_ref()?;
-            if !self.is_block_addressable_in_current_mode(snap, &sel.anchor.block_id)
-                || !self.is_block_addressable_in_current_mode(snap, &sel.focus.block_id)
-            {
-                return None;
-            }
-            if let Some(pre) = self.editor.preedit.as_ref() {
+        let mut pruned = false;
+        if self.editor.selection.is_some() {
+            let valid_rep = self.editor.preedit.as_ref().map(|pre| {
+                let snap = self.snapshot.as_ref()?;
                 let rep = self.composition_selection()?;
                 if !self.is_block_addressable_in_current_mode(snap, &rep.anchor.block_id)
                     || !self.is_block_addressable_in_current_mode(snap, &rep.focus.block_id)
@@ -76,38 +72,67 @@ impl PlaygroundView {
                 if rep.anchor.block_id != rep.focus.block_id && backward != pre.backward {
                     return None;
                 }
-            }
-            let a_max = self
-                .block_text(&sel.anchor.block_id)?
-                .encode_utf16()
-                .count() as u64;
-            let f_max = self.block_text(&sel.focus.block_id)?.encode_utf16().count() as u64;
-            Some((a_max, f_max))
-        });
-        let mut pruned = false;
-        if self.editor.selection.is_some() {
-            match endpoint_bounds {
-                None => {
-                    self.editor.selection = self.keep_composition_at_the_end_left();
-                    if self.editor.selection.is_none() {
-                        self.editor.preedit = None;
-                    }
-                    self.editor.last_typing = None;
-                    self.editor.pending_marks.clear();
-                    self.editor.slash_trigger = None;
-                    self.overlays.set_keyboard_toolbar_visible(false);
-                    pruned = true;
+                let a_max = self
+                    .block_text(&rep.anchor.block_id)?
+                    .encode_utf16()
+                    .count() as u64;
+                let f_max = self.block_text(&rep.focus.block_id)?.encode_utf16().count() as u64;
+                Some((rep, a_max, f_max))
+            });
+            if matches!(valid_rep, Some(None)) {
+                self.editor.selection = self.collapse_composition();
+                if self.editor.selection.is_none() {
+                    self.editor.preedit = None;
                 }
-                Some((a_max, f_max)) => {
-                    if let Some(sel) = self.editor.selection.as_mut()
-                        && (sel.anchor.caret.utf16_offset > a_max
-                            || sel.focus.caret.utf16_offset > f_max)
+                self.editor.last_typing = None;
+                self.editor.pending_marks.clear();
+                self.editor.slash_trigger = None;
+                self.overlays.set_keyboard_toolbar_visible(false);
+                pruned = true;
+            } else {
+                let endpoint_bounds = self.editor.selection.as_ref().and_then(|sel| {
+                    let snap = self.snapshot.as_ref()?;
+                    if !self.is_block_addressable_in_current_mode(snap, &sel.anchor.block_id)
+                        || !self.is_block_addressable_in_current_mode(snap, &sel.focus.block_id)
                     {
-                        sel.anchor.caret.utf16_offset = sel.anchor.caret.utf16_offset.min(a_max);
-                        sel.focus.caret.utf16_offset = sel.focus.caret.utf16_offset.min(f_max);
-                        self.editor.preedit = None;
+                        return None;
+                    }
+                    let a_max = self
+                        .block_text(&sel.anchor.block_id)?
+                        .encode_utf16()
+                        .count() as u64;
+                    let f_max = self.block_text(&sel.focus.block_id)?.encode_utf16().count() as u64;
+                    Some((a_max, f_max))
+                });
+                match endpoint_bounds {
+                    None => {
+                        self.editor.selection =
+                            valid_rep.flatten().map(|(mut rep, a_max, f_max)| {
+                                rep.anchor.caret.utf16_offset =
+                                    rep.anchor.caret.utf16_offset.min(a_max);
+                                rep.focus.caret.utf16_offset =
+                                    rep.focus.caret.utf16_offset.min(f_max);
+                                rep
+                            });
                         self.editor.last_typing = None;
+                        self.editor.pending_marks.clear();
+                        self.editor.slash_trigger = None;
+                        if self.editor.selection.is_none() {
+                            self.overlays.set_keyboard_toolbar_visible(false);
+                        }
                         pruned = true;
+                    }
+                    Some((a_max, f_max)) => {
+                        if let Some(sel) = self.editor.selection.as_mut()
+                            && (sel.anchor.caret.utf16_offset > a_max
+                                || sel.focus.caret.utf16_offset > f_max)
+                        {
+                            sel.anchor.caret.utf16_offset =
+                                sel.anchor.caret.utf16_offset.min(a_max);
+                            sel.focus.caret.utf16_offset = sel.focus.caret.utf16_offset.min(f_max);
+                            self.editor.last_typing = None;
+                            pruned = true;
+                        }
                     }
                 }
             }

@@ -180,6 +180,9 @@ impl PlaygroundView {
                 if self.mode == PlaygroundMode::Page && self.page_readonly {
                     return;
                 }
+                if !self.commit_preedit_before_drag(block_id, window, cx) {
+                    return;
+                }
                 self.editor.dragging = false;
                 let now_ms = self.now_ms(cx);
                 let dragged_ids = self.resolve_multi_drag_ids(block_id);
@@ -190,6 +193,9 @@ impl PlaygroundView {
             }
             OverlayEvent::DragHandlePress { block_id, anchor } => {
                 if self.mode == PlaygroundMode::Page && self.page_readonly {
+                    return;
+                }
+                if !self.commit_preedit_before_drag(block_id, window, cx) {
                     return;
                 }
                 self.editor.dragging = false;
@@ -739,5 +745,24 @@ impl PlaygroundView {
         let result = call(self.overlays.active_text_field_mut()?);
         self.sync_link_input(input, window, cx);
         Some(result)
+    }
+
+    fn commit_preedit_before_drag(
+        &mut self,
+        block_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.editor.preedit.is_some() {
+            self.commit_active_preedit(window, cx);
+            if self
+                .snapshot
+                .as_ref()
+                .is_some_and(|snap| snap.block(block_id).is_none())
+            {
+                return false;
+            }
+        }
+        true
     }
 }

@@ -138,7 +138,7 @@ pub(crate) struct CachedPreeditSnapshot {
 impl PlaygroundView {
     /// Collapse a composition whose range lost one end or reversed block order to its start.
     /// If the start is gone, keep the end that is left. The commit replaces no other text.
-    pub(crate) fn keep_composition_at_the_end_left(&mut self) -> Option<DocumentSelection> {
+    pub(crate) fn collapse_composition(&mut self) -> Option<DocumentSelection> {
         let pre = self.editor.preedit.as_ref()?;
         let mut at = pre.replacement.clone();
         let snapshot = self.snapshot.as_ref()?;
