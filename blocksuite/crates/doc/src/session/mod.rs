@@ -437,7 +437,14 @@ impl PageDocSession {
 
     pub(super) fn record_commit(&mut self, commit: PageCommit) -> PageCommit {
         if let Some(change) = &commit {
-            if change.origin_kind == SessionOriginKind::LocalTransact {
+            let keep_shadow = match change.origin_kind {
+                SessionOriginKind::LocalTransact => true,
+                SessionOriginKind::Undo { stack_id } | SessionOriginKind::Redo { stack_id } => {
+                    stack_id == self.undo_stack_id.0
+                }
+                _ => false,
+            };
+            if keep_shadow {
                 Self::queue_validation_delta(self.validation_shadow.get_mut(), &change.update);
             } else {
                 *self.validation_shadow.get_mut() = None;
@@ -565,7 +572,7 @@ impl PageDocSession {
         self.last_text_deletion = None;
         self.last_history_topology_patch = None;
         self.history_splice_origins.get_mut().clear();
-        // Clearing history can collect deleted items without emitting a delta.
+        // Drop the shadow after clearing history so retained tombstones and queued deltas reset.
         *self.validation_shadow.get_mut() = None;
         Ok(())
     }

@@ -507,6 +507,15 @@ impl PageDocSession {
     }
 }
 
+/// Shadow document invariant:
+/// - After replaying queued deltas from `LocalTransact`, `apply_remote_update_v1`,
+///   and primary-stack `Undo` or `Redo` commits, the shadow matches the struct set
+///   and visible state of the live document.
+/// - Garbage collection state and merged tombstone boundaries can differ from the live
+///   document because the shadow runs with `auto_gc(false)`.
+/// - The shadow omits `store.redone`. Closures in `structural_edit` and
+///   `structural_edit_checked` must not call `resolve_relative_position(..., true)`
+///   or read `type_status` of deleted items.
 impl ValidationShadow {
     fn replay(mut self: Box<Self>) -> Option<Box<Self>> {
         for delta in self.pending_deltas.drain(..) {
@@ -945,23 +954,65 @@ mod tests {
     }
 
     #[test]
-    fn validation_replays_text_edits_and_rebuilds_after_undo_and_redo() -> DocResult {
+    fn validation_replays_text_and_history_edits_without_rebuilding_shadow() -> DocResult {
         let mut page = page()?;
         page.structural_edit(2, |p| insert(p, 1, "B", 2))?;
-        assert!(page.validation_shadow.get_mut().is_some());
+        let shadow_id = page
+            .validation_shadow
+            .borrow()
+            .as_ref()
+            .expect("warm shadow after structural_edit")
+            .page
+            .instance_id();
         page.splice_editable_text("root", &[(2..2, "C")], 3)?;
         page.structural_edit(4, |p| insert(p, 3, "D", 4))?;
         assert_eq!(page.read_page_title()?.as_deref(), Some("ABCD"));
+        assert_eq!(
+            page.validation_shadow
+                .borrow()
+                .as_ref()
+                .map(|s| s.page.instance_id()),
+            Some(shadow_id)
+        );
         assert!(page.undo()?.is_some());
-        assert!(page.validation_shadow.get_mut().is_none());
+        assert!(page.has_validation_shadow());
+        assert_eq!(
+            page.validation_shadow
+                .borrow()
+                .as_ref()
+                .map(|s| s.page.instance_id()),
+            Some(shadow_id)
+        );
         page.untracked_edit(|p| {
             p.add_block("divider", BlockSpec::Divider, None, None, 0)
                 .map(drop)
         })?;
-        assert!(page.validation_shadow.get_mut().is_some());
+        assert!(page.has_validation_shadow());
+        assert_eq!(
+            page.validation_shadow
+                .borrow()
+                .as_ref()
+                .map(|s| s.page.instance_id()),
+            Some(shadow_id)
+        );
         assert!(page.redo()?.is_some());
-        assert!(page.validation_shadow.get_mut().is_none());
+        assert!(page.has_validation_shadow());
+        assert_eq!(
+            page.validation_shadow
+                .borrow()
+                .as_ref()
+                .map(|s| s.page.instance_id()),
+            Some(shadow_id)
+        );
         page.structural_edit(5, |p| insert(p, 4, "E", 5))?;
+        assert!(page.has_validation_shadow());
+        assert_eq!(
+            page.validation_shadow
+                .borrow()
+                .as_ref()
+                .map(|s| s.page.instance_id()),
+            Some(shadow_id)
+        );
         assert_eq!(page.read_page_title()?.as_deref(), Some("ABCDE"));
         Ok(())
     }

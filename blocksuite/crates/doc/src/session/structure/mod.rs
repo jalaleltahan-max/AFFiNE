@@ -5,6 +5,8 @@ mod direct;
 mod direct_tests;
 mod paste_direct;
 mod reparent;
+#[cfg(test)]
+mod tests_validation_undo;
 mod text_batch;
 mod transaction;
 

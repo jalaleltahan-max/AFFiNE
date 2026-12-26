@@ -370,11 +370,25 @@ impl PageDocSession {
         self.last_history_topology_patch = None;
         let raw_was_dirty = self.registration_order.borrow().raw_mutation;
         self.sync_raw_registration();
-        self.close_history_group()?;
-        let res = if redo {
-            self.session.redo_stack(self.undo_stack_id)?
-        } else {
-            self.session.undo_stack(self.undo_stack_id)?
+        let res = self.close_history_group().and_then(|()| {
+            let step = if redo {
+                self.session.redo_stack(self.undo_stack_id)
+            } else {
+                self.session.undo_stack(self.undo_stack_id)
+            };
+            step.map_err(Into::into)
+        });
+        let res = match res {
+            Ok(commit) => commit,
+            Err(err) => {
+                *self.validation_shadow.get_mut() = None;
+                self.last_text_deletion = None;
+                if self.session.tx_depth() == 0 {
+                    self.registration_order.get_mut().raw_mutation = true;
+                    self.invalidate_after_inner_mut();
+                }
+                return Err(err);
+            }
         };
         let consumed_origin = if res.is_some() {
             self.history_splice_origins
