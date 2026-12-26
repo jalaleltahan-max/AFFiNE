@@ -23,9 +23,12 @@ pub const WEEKDAY_SHORT: [Key; 7] = [
 pub const WEEK_START_DAY: i64 = 0;
 
 /// Weekday labels of the journal date picker from [`WEEK_START_DAY`] on, as `0.27.5`
-/// `WeekHeader` splits `com.affine.calendar-date-picker.week-days` at each `,`.
+/// splits `com.affine.calendar-date-picker.week-days` at `,` or Arabic `،` and trims spaces.
 pub fn journal_week_days(locale: Locale) -> impl Iterator<Item = &'static str> {
-    Key::MobileJournalWeekDays.t(locale).split(',')
+    Key::MobileJournalWeekDays
+        .t(locale)
+        .split([',', '،'])
+        .map(str::trim)
 }
 
 /// Inline direction of the shell layout for `locale`.

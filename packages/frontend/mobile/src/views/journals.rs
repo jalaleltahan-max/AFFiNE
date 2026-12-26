@@ -757,8 +757,7 @@ mod tests {
             (Locale::Ja, ["日", "月", "火", "水", "木", "金", "土"], "日"),
             (Locale::De, ["So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"], "S"),
             (Locale::Fr, ["Di", "Lu", "Ma", "Me", "Je", "Ve", "Sa"], "D"),
-            // `ar` has no text of its own and falls back to `en`.
-            (Locale::Ar, ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"], "ح"),
+            (Locale::Ar, ["أ", "إث", "ث", "أر", "خ", "ج", "س"], "ح"),
         ] {
             let got: Vec<_> = locale_format::journal_week_days(locale).collect();
             assert_eq!(got, labels, "{locale:?}");
@@ -766,6 +765,23 @@ mod tests {
                 locale_format::WEEKDAY_SHORT[0].t(locale),
                 short_first,
                 "{locale:?}"
+            );
+        }
+        for (locale, labels) in [
+            (Locale::Ko, ["일", "월", "화", "수", "목", "금", "토"]),
+            (Locale::Hu, ["V", "H", "K", "Sze", "Cs", "P", "Szo"]),
+            (Locale::Pl, ["Nd", "Pn", "Wt", "Śr", "Cz", "Pt", "So"]),
+        ] {
+            let got: Vec<_> = locale_format::journal_week_days(locale).collect();
+            assert_eq!(got, labels, "{locale:?}");
+        }
+        for locale in Locale::ALL {
+            let got: Vec<_> = locale_format::journal_week_days(locale).collect();
+            assert_eq!(got.len(), 7, "{locale:?}: {got:?}");
+            assert!(
+                got.iter()
+                    .all(|label| !label.is_empty() && *label == label.trim()),
+                "{locale:?}: {got:?}"
             );
         }
         assert_eq!(
