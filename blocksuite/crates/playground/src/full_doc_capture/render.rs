@@ -103,7 +103,7 @@ impl Render for CaptureView {
     }
 }
 
-fn canvas_input<'a>(
+pub(crate) fn canvas_input<'a>(
     view: &'a PlaygroundView,
     snapshot: &'a PageSnapshot,
     palette: &'a crate::theme::Palette,

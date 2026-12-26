@@ -538,6 +538,14 @@ impl ShellEditors {
     }
 }
 
+/// PNG-encoded offscreen rasterization of selected Edgeless canvas elements.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RasterizedCanvasImage {
+    pub png_bytes: Vec<u8>,
+    pub width_px: u32,
+    pub height_px: u32,
+}
+
 /// Reads and edits the one document that a pane showed when the handle was made. Each call
 /// first reads the pane again and fails with [`EditorError::Stale`] once the pane shows
 /// another document or another visit of it, closes, or builds its editor again, so a handle
@@ -598,6 +606,56 @@ impl EditorHandle {
         Ok(view.update(cx, |view, cx| {
             view.edgeless_select_and_focus(element_ids, cx)
         }))
+    }
+
+    /// Offscreen-rasterize Edgeless `element_ids` to PNG without mutating camera, selection,
+    /// inline editing, or clipboard. Supported on macOS desktop hosts; returns `Ok(None)` on
+    /// Wasm, mobile, non-Edgeless mode, empty/unknown IDs, `max_edge_px == 0`, or unsupported hosts.
+    pub fn edgeless_rasterize_elements(
+        &self,
+        element_ids: &[String],
+        max_edge_px: u32,
+        padding_px: u32,
+        background: Option<[u8; 4]>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> ui::Task<Result<Option<RasterizedCanvasImage>, EditorError>> {
+        if self.editors.live.borrow().rendering.get() {
+            return ui::Task::ready(Err(EditorError::Stale));
+        }
+        let (view, _) = match self.view(cx) {
+            Ok(v) => v,
+            Err(err) => return ui::Task::ready(Err(err)),
+        };
+        #[cfg(any(target_family = "wasm", target_os = "android", target_os = "ios"))]
+        {
+            let _ = (view, element_ids, max_edge_px, padding_px);
+            let _ = (background, window, cx);
+            ui::Task::ready(Ok(None))
+        }
+        #[cfg(not(any(target_family = "wasm", target_os = "android", target_os = "ios")))]
+        {
+            let task = PlaygroundView::rasterize_edgeless_elements(
+                &view,
+                element_ids,
+                max_edge_px,
+                padding_px,
+                background,
+                window,
+                cx,
+            );
+            cx.background_executor().spawn(async move {
+                Ok(task
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|(png_bytes, width_px, height_px)| RasterizedCanvasImage {
+                        png_bytes,
+                        width_px,
+                        height_px,
+                    }))
+            })
+        }
     }
 
     /// Run `edit` as one undo step through [`PlaygroundView::edit_page`]. A read-only document

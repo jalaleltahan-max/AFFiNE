@@ -7,6 +7,12 @@ use crate::PlaygroundView;
 
 #[cfg(not(target_family = "wasm"))]
 mod render;
+#[cfg(all(
+    not(target_family = "wasm"),
+    not(target_os = "android"),
+    not(target_os = "ios")
+))]
+pub(crate) use render::canvas_input;
 
 #[derive(Debug)]
 pub enum CaptureError {
