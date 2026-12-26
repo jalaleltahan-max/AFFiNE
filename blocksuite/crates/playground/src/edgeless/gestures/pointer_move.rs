@@ -31,6 +31,7 @@ impl PlaygroundView {
         if let Some(prev) = self.edgeless.drag_pan_anchor {
             let dx = f32::from(event.position.x) - f32::from(prev.x);
             let dy = f32::from(event.position.y) - f32::from(prev.y);
+            self.pending_edgeless_focus = None;
             self.edgeless.camera.pan_by_screen_delta(dx, dy);
             self.edgeless.drag_pan_anchor = Some(event.position);
             self.edgeless.camera_initialized = true;
@@ -226,6 +227,7 @@ impl PlaygroundView {
                 if total_dx.hypot(total_dy) > 4.0 {
                     *moved = true;
                 }
+                self.pending_edgeless_focus = None;
                 self.edgeless.camera.pan_by_screen_delta(dx, dy);
                 *last_screen = event.position;
                 self.edgeless.camera_initialized = true;

@@ -232,7 +232,7 @@ fn build_ordered_indices(
     let ordered: Vec<(usize, &SurfaceElement)> = elements
         .iter()
         .enumerate()
-        .filter(|(_, e)| !e.hidden && !collapsed_hidden.contains(&e.id))
+        .filter(|(_, e)| super::is_surface_element_visible(e, collapsed_hidden))
         .collect();
     if let Some(root) = doc_root {
         crate::edgeless::Layers::from_root(root)

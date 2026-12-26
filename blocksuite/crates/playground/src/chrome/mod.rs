@@ -452,7 +452,6 @@ impl PlaygroundView {
                 let focus = self.visual_focus()?;
                 Some((editing_id, is_note, sel, focus))
             });
-
         let (_, utc_offset_minutes) = self.local_calendar_now(cx);
         let offset_at = self.utc_offset_resolver();
         self.sync_audio_host_env();
@@ -501,6 +500,7 @@ impl PlaygroundView {
             }
             prepared
         };
+        self.apply_pending_edgeless_focus(vp_size, window, cx);
         self.sync_edgeless_audio(&render_snapshot, viewport_width, viewport_height, cx);
         if !presenting {
             self.reveal_edgeless_spatial_caret(window);

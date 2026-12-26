@@ -578,6 +578,28 @@ impl EditorHandle {
         view.read(cx).edgeless_viewport_bounds()
     }
 
+    /// Select the existing visible Edgeless canvas items in `element_ids` and focus the viewport
+    /// on their combined bounding box. Returns `Err(EditorError::Stale)` while the shell renders
+    /// or when the handle is stale, `Err(EditorError::Composing)` during active IME composition
+    /// (checked before touching the editor view), and `Ok(false)` with no side effects outside
+    /// Edgeless mode or when none of `element_ids` match a visible canvas item.
+    pub fn edgeless_select_and_focus(
+        &self,
+        element_ids: &[String],
+        cx: &mut App,
+    ) -> Result<bool, EditorError> {
+        if self.editors.live.borrow().rendering.get() {
+            return Err(EditorError::Stale);
+        }
+        if self.selection_snapshot(cx)?.composing {
+            return Err(EditorError::Composing);
+        }
+        let (view, _) = self.view(cx)?;
+        Ok(view.update(cx, |view, cx| {
+            view.edgeless_select_and_focus(element_ids, cx)
+        }))
+    }
+
     /// Run `edit` as one undo step through [`PlaygroundView::edit_page`]. A read-only document
     /// or an active composition refuses it before any write.
     pub fn edit_page<R>(

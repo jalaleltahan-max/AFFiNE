@@ -41,6 +41,42 @@ pub(crate) fn surface_ref_icon(flavour: &str) -> &'static ui_tokens::IconDef {
     }
 }
 
+/// Returns `true` when `element` is not hidden directly and is not a descendant of a collapsed
+/// mindmap node. Shared by surface layout/rendering and canvas element selection/focus.
+pub fn is_surface_element_visible(
+    element: &blocksuite_playground_doc::read::SurfaceElement,
+    collapsed_hidden: &std::collections::BTreeSet<String>,
+) -> bool {
+    !element.hidden && !collapsed_hidden.contains(&element.id)
+}
+
+/// Collects all descendant node IDs hidden beneath collapsed nodes of visible mindmaps.
+pub fn collect_collapsed_hidden_ids(
+    elements: &[blocksuite_playground_doc::read::SurfaceElement],
+) -> std::collections::BTreeSet<String> {
+    let mut hidden = std::collections::BTreeSet::new();
+    for el in elements {
+        if !el.hidden
+            && let blocksuite_playground_doc::read::SurfaceElementKind::Mindmap(map) = &el.kind
+        {
+            hidden.extend(collapsed_descendant_ids(map));
+        }
+    }
+    hidden
+}
+
+/// Returns all surface elements currently visible on the canvas (excluding `hidden` elements
+/// and descendants of collapsed mindmap nodes).
+pub fn visible_surface_elements(
+    elements: &[blocksuite_playground_doc::read::SurfaceElement],
+) -> Vec<&blocksuite_playground_doc::read::SurfaceElement> {
+    let collapsed_hidden = collect_collapsed_hidden_ids(elements);
+    elements
+        .iter()
+        .filter(|e| is_surface_element_visible(e, &collapsed_hidden))
+        .collect()
+}
+
 /// Resolves layout bounds for all visible surface elements, including mindmap-positioned
 /// child nodes and routed connector polylines (so bound endpoint `[u, v]` port ratios are
 /// never mistaken for world-space coordinates near the origin).
@@ -58,7 +94,7 @@ pub(crate) fn resolve_surface_scene_bounds(
     > = None;
     for e in elements
         .iter()
-        .filter(|e| !e.hidden && !collapsed_hidden.contains(&e.id))
+        .filter(|e| is_surface_element_visible(e, &collapsed_hidden))
     {
         match &e.kind {
             blocksuite_playground_doc::read::SurfaceElementKind::Connector(c) => {

@@ -490,12 +490,8 @@ impl PlaygroundView {
                 return;
             }
             view.edgeless_commit_inline_edit(window, cx);
-            view.edgeless_set_selection(selection, cx);
-            if let Some(bounds) = view.edgeless.authoring.selection_world_aabb() {
-                let mut camera = view.edgeless_camera();
-                camera.fit_to_bounds(bounds, view.canvas_rect(window).1, 48.0);
-                view.set_edgeless_camera(camera.pan_x, camera.pan_y, camera.zoom, cx);
-            }
+            let vp_size = view.canvas_rect(window).1;
+            view.focus_edgeless_selection(selection, vp_size, true, cx);
         });
     }
 

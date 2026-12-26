@@ -709,3 +709,89 @@ fn corner_widget_mounts_bottom_right_and_shell_navigation_respects_visibility_an
     assert!(!app.update(|cx| nav.open_nav_item("contrib.full_nav", true, cx)));
     assert!(!app.update(|cx| nav.open_doc(&other_doc, cx)));
 }
+
+#[test]
+fn shell_navigation_center_peek_opens_docs_switches_targets_and_guards_overlays() {
+    let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+    let page_doc = state.store.create_doc("Page Note", DocMode::Page, None, 10);
+    let board_doc = state.store.create_doc("Board", DocMode::Edgeless, None, 11);
+    let trashed_doc = state.store.create_doc("Trashed", DocMode::Page, None, 12);
+    assert!(state.store.trash_doc(&trashed_doc, 13));
+    state.navigate_active_pane(DesktopRoute::AllDocs);
+
+    let (_, app, handle, hw) = open_test_shell(state, 1280, 800);
+    let is_all = |s: &DesktopShellView| {
+        matches!(s.state.split.active().active_route(), DesktopRoute::AllDocs)
+    };
+    let nav = app.update(|cx| {
+        let nav = handle
+            .update(cx, |shell, _, _| {
+                shell.state.inspector_tab = Some(DocInspectorTab::Outline);
+                let mut slots = WindowContributions { shell };
+                slots.add_sidebar_nav_item(SidebarNavItem {
+                    id: "contrib.peek_nav",
+                    label: "Peek Nav",
+                    label_in: None,
+                    icon: icons::INFORMATION,
+                    visible: None,
+                    build: Rc::new(|_, cx| cx.new(|_| NavPanel).into()),
+                });
+                slots.navigation()
+            })
+            .unwrap();
+        assert!(!nav.open_nav_item_in("contrib.peek_nav", ShellOpenMode::CenterPeek, true, cx));
+        assert!(!nav.open_doc_in("missing-doc", ShellOpenMode::CenterPeek, cx));
+        handle
+            .update(cx, |s, _, _| {
+                assert!(!s.state.peek_view.is_open() && is_all(s));
+                assert_eq!(s.state.inspector_tab, Some(DocInspectorTab::Outline));
+            })
+            .unwrap();
+        nav
+    });
+    let peek = |id: &str, cx: &mut App| nav.open_doc_in(id, ShellOpenMode::CenterPeek, cx);
+
+    for (case, doc_id, expect_edgeless) in [
+        ("page", page_doc.as_str(), false),
+        ("edgeless", board_doc.as_str(), true),
+        ("trashed", trashed_doc.as_str(), false),
+    ] {
+        app.update(|cx| assert!(peek(doc_id, cx), "{case}"));
+        hw.request_frame();
+        app.update(|cx| {
+            handle
+                .update(cx, |s, _, cx| {
+                    assert!(s.state.peek_view.is_open() && is_all(s), "{case}");
+                    assert_eq!(s.state.peek_view.doc_id.as_deref(), Some(doc_id), "{case}");
+                    assert_eq!(s.state.peek_view.mode, None, "{case}");
+                    if expect_edgeless {
+                        let peek_ent = s.editor_host().peek_entity().expect("peek editor");
+                        let mode = peek_ent.read(cx).mode();
+                        assert_eq!(mode, playground::PlaygroundMode::Edgeless, "{case}");
+                    }
+                })
+                .unwrap();
+            assert!(!peek(&page_doc, cx), "{case}: blocked while peek open");
+            handle
+                .update(cx, |s, _, _| {
+                    assert_eq!(s.state.peek_view.doc_id.as_deref(), Some(doc_id), "{case}");
+                    s.state.peek_view.close();
+                })
+                .unwrap();
+        });
+    }
+    app.update(|cx| {
+        handle
+            .update(cx, |s, _, cx| {
+                let _r = s.rendering_contributions();
+                assert!(!peek(&page_doc, cx) && !s.state.peek_view.is_open());
+                s.state.quick_search.open = true;
+            })
+            .unwrap();
+        assert!(!peek(&page_doc, cx));
+        let open = handle
+            .read_with(cx, |s, _| s.state.peek_view.is_open())
+            .unwrap();
+        assert!(!open);
+    });
+}

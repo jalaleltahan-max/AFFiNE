@@ -226,6 +226,7 @@ impl PlaygroundView {
         self.code_scroll_fling = None;
         self.popover_scroll_fling = None;
         self.edgeless_pan_fling = None;
+        self.pending_edgeless_focus = None;
         self.touch_long_press_anchor = None;
         self.touch_selection_menu_open = false;
         self.edgeless_readonly_selection_target = None;
@@ -326,6 +327,7 @@ impl PlaygroundView {
         self.code_scroll_fling = None;
         self.popover_scroll_fling = None;
         self.edgeless_pan_fling = None;
+        self.pending_edgeless_focus = None;
         self.touch_selection_menu_open = false;
         self.database_record_sheet = None;
         self.close_pdf_viewer_preserving_embedded();

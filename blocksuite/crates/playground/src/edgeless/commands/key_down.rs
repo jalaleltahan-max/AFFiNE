@@ -354,6 +354,7 @@ impl PlaygroundView {
                     f32::from(vp_size.width).max(1.0),
                     f32::from(vp_size.height).max(1.0),
                 );
+                self.pending_edgeless_focus = None;
                 self.edgeless_camera_transition = None;
                 self.edgeless
                     .camera
@@ -368,6 +369,7 @@ impl PlaygroundView {
                     f32::from(vp_size.width).max(1.0),
                     f32::from(vp_size.height).max(1.0),
                 );
+                self.pending_edgeless_focus = None;
                 self.edgeless_camera_transition = None;
                 self.edgeless
                     .camera
@@ -382,6 +384,7 @@ impl PlaygroundView {
                     f32::from(vp_size.width).max(1.0),
                     f32::from(vp_size.height).max(1.0),
                 );
+                self.pending_edgeless_focus = None;
                 self.edgeless_camera_transition = None;
                 self.edgeless
                     .camera

@@ -55,6 +55,8 @@ pub enum ShellOpenMode {
     NewTab,
     /// Open a pane to the right or reuse the last pane when the split is full.
     SplitView,
+    /// Open a document in the centered peek preview.
+    CenterPeek,
 }
 
 /// Restricted shell navigation handle for contributions. Operations return `false` while the
@@ -127,7 +129,7 @@ impl ShellNavigation {
     }
 
     /// Open a sidebar nav item in `mode`. Close the right sidebar on success if requested.
-    /// On Web Desktop, `NewTab` returns `false` for sidebar nav items.
+    /// Returns `false` with no side effects for `CenterPeek`, and for `NewTab` on Web Desktop.
     pub fn open_nav_item_in(
         &self,
         item_id: &str,
@@ -203,37 +205,51 @@ fn open_route_in(
     route: DesktopRoute,
     mode: ShellOpenMode,
     doc_mode: Option<DocViewMode>,
-    _cx: &mut Context<DesktopShellView>,
+    cx: &mut Context<DesktopShellView>,
 ) -> bool {
-    let state = &mut shell.state;
     match mode {
         ShellOpenMode::CurrentPane => {
+            let state = &mut shell.state;
             let scope = state.current_scope();
             state.split.active_mut().navigate(scope, route, doc_mode);
             if !state.web_chrome {
                 state.split.sync_app_tab();
             }
         }
-        ShellOpenMode::NewTab if state.web_chrome => {
+        ShellOpenMode::NewTab if shell.state.web_chrome => {
             #[cfg(target_arch = "wasm32")]
             if route.doc_id().is_some() {
                 return crate::open_mode::open_route(
                     shell,
                     &route,
                     crate::open_mode::OpenMode::NewTab,
-                    _cx,
+                    cx,
                 );
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = cx;
             return false;
         }
         ShellOpenMode::NewTab => {
-            state.open_route_in_new_app_tab(route, doc_mode.unwrap_or(DocViewMode::Page));
+            shell
+                .state
+                .open_route_in_new_app_tab(route, doc_mode.unwrap_or(DocViewMode::Page));
         }
         ShellOpenMode::SplitView => {
+            let state = &mut shell.state;
             let scope = state.current_scope();
             state
                 .split
                 .open_in_split(scope, route, doc_mode.unwrap_or(DocViewMode::Page));
+        }
+        ShellOpenMode::CenterPeek => {
+            let DesktopRoute::Doc(id) = &route else {
+                return false;
+            };
+            // Flush active pane edits into the store before the peek mounts its snapshot.
+            shell.sync_editors(cx);
+            shell.state.open_peek_view(id);
+            return shell.state.peek_view.doc_id.as_deref() == Some(id.as_str());
         }
     }
     true
@@ -394,6 +410,7 @@ mod tests {
                                         &DesktopRoute::AllDocs
                                     );
                                 }
+                                ShellOpenMode::CenterPeek => unreachable!(),
                             }
                         })
                         .unwrap();
@@ -413,6 +430,7 @@ mod tests {
                 ShellOpenMode::CurrentPane,
                 ShellOpenMode::NewTab,
                 ShellOpenMode::SplitView,
+                ShellOpenMode::CenterPeek,
             ] {
                 assert!(!nav.open_doc_in(&doc, mode, cx), "{mode:?}");
                 assert!(!nav.open_nav_item_in(NAV_ID, mode, true, cx), "{mode:?}");

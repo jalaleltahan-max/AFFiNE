@@ -1,13 +1,198 @@
 //! Camera entry points of [`PlaygroundView`]: host camera control, wheel and pinch input.
 
-use ui::{PinchEvent, ScrollEvent, Window, prelude::*, px, size};
+use std::collections::HashSet;
+
+use blocksuite_editor::edgeless::WorldRect;
+use blocksuite_playground_doc::read::{BlockContent, PageSnapshot, SurfaceElementKind};
+use ui::{PinchEvent, Pixels, ScrollEvent, Size, Window, prelude::*, px, size};
 
 use super::EdgelessCamera;
 use crate::{PlaygroundView, SCROLL_LINE};
 
+const FOCUS_PADDING_PX: f32 = 48.0;
+
+fn collect_snapshot_spatial_ids(snapshot: &PageSnapshot) -> HashSet<&str> {
+    let Some(root) = snapshot.root.as_ref() else {
+        return HashSet::new();
+    };
+    let mut ids: HashSet<&str> = blocksuite_editor::edgeless::spatial_blocks(root)
+        .into_iter()
+        .map(|node| node.id.as_str())
+        .collect();
+    for child in &root.children {
+        if let BlockContent::Surface { elements, .. } = &child.content {
+            for el in blocksuite_editor::surface::visible_surface_elements(elements) {
+                if !matches!(el.kind, SurfaceElementKind::Unknown { .. }) {
+                    ids.insert(el.id.as_str());
+                }
+            }
+        }
+    }
+    ids
+}
+
 impl PlaygroundView {
     pub fn edgeless_camera(&self) -> EdgelessCamera {
         self.edgeless.camera
+    }
+
+    fn is_edgeless_viewport_measured(&self, vp_size: Size<Pixels>) -> bool {
+        f32::from(vp_size.width) > 0.0
+            && f32::from(vp_size.height) > 0.0
+            && (!self.hide_chrome
+                || self
+                    .embedded_probe
+                    .get()
+                    .is_some_and(|(_, _, pw, ph)| pw > 0.0 && ph > 0.0))
+    }
+
+    fn apply_edgeless_camera_fit(
+        &mut self,
+        bounds: WorldRect,
+        vp_size: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut camera = self.edgeless_camera();
+        camera.fit_to_bounds(bounds, vp_size, FOCUS_PADDING_PX);
+        self.set_edgeless_camera(camera.pan_x, camera.pan_y, camera.zoom, cx);
+    }
+
+    pub(crate) fn focus_edgeless_selection(
+        &mut self,
+        selection: Vec<String>,
+        vp_size: Size<Pixels>,
+        has_window: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.edgeless_set_selection(selection.iter().cloned(), cx);
+        let targets: HashSet<&str> = selection.iter().map(String::as_str).collect();
+        let all_painted = self.edgeless.has_rendered_doc_rev(self.doc_rev) && {
+            let painted: HashSet<&str> = self
+                .edgeless
+                .authoring
+                .painted_items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect();
+            targets.iter().all(|id| painted.contains(id))
+        };
+        let measured =
+            (has_window && f32::from(vp_size.width) > 0.0 && f32::from(vp_size.height) > 0.0)
+                || self.is_edgeless_viewport_measured(vp_size);
+        if all_painted
+            && measured
+            && let Some(bounds) = self
+                .edgeless
+                .authoring
+                .world_aabb_for_ids(|id| targets.contains(id))
+        {
+            self.apply_edgeless_camera_fit(bounds, vp_size, cx);
+            return;
+        }
+        if let Some(doc_id) = self.active_doc_id().map(str::to_owned) {
+            self.pending_edgeless_focus = Some((
+                doc_id,
+                self.document().workspace.room().to_owned(),
+                selection,
+            ));
+        }
+        cx.notify();
+    }
+
+    fn resolve_focusable_spatial_ids(&self, element_ids: &[String]) -> Vec<String> {
+        let Some(snapshot) = self.snapshot.as_deref() else {
+            return Vec::new();
+        };
+        let spatial_ids = collect_snapshot_spatial_ids(snapshot);
+        let rendered_painted: Option<HashSet<&str>> =
+            self.edgeless.has_rendered_doc_rev(self.doc_rev).then(|| {
+                self.edgeless
+                    .authoring
+                    .painted_items
+                    .iter()
+                    .map(|item| item.id.as_str())
+                    .collect()
+            });
+        let mut seen = HashSet::with_capacity(element_ids.len());
+        element_ids
+            .iter()
+            .filter(|id| !id.is_empty() && seen.insert(id.as_str()))
+            .filter(|id| {
+                spatial_ids.contains(id.as_str())
+                    && rendered_painted
+                        .as_ref()
+                        .is_none_or(|painted| painted.contains(id.as_str()))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Select the existing Edgeless canvas items in `element_ids` and fit the camera to their
+    /// combined world bounding box.
+    ///
+    /// Returns `false` with no side effects when no page is mounted, the view is not in Edgeless
+    /// mode, an IME composition is active, or none of `element_ids` match a visible spatial item
+    /// in the current document. When any matched item has not been painted for the current
+    /// revision or the viewport has not been measured, selection updates immediately and camera
+    /// fitting runs on the next Edgeless scene pass.
+    pub fn edgeless_select_and_focus(
+        &mut self,
+        element_ids: &[String],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.page_id.is_none()
+            || self.mode != crate::PlaygroundMode::Edgeless
+            || element_ids.is_empty()
+            || self.has_active_ime_composition(cx)
+        {
+            return false;
+        }
+        let mut matched = self.resolve_focusable_spatial_ids(element_ids);
+        if matched.is_empty() {
+            return false;
+        }
+
+        if self.edgeless.authoring.inline_edit.is_some() {
+            self.edgeless_commit_inline_edit_inner(None, cx);
+            matched = self.resolve_focusable_spatial_ids(&matched);
+            if matched.is_empty() {
+                return false;
+            }
+        }
+
+        let (_, vp_size) = self.canvas_rect_cached();
+        self.focus_edgeless_selection(matched, vp_size, false, cx);
+        true
+    }
+
+    pub(crate) fn apply_pending_edgeless_focus(
+        &mut self,
+        vp_size: Size<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_edgeless_viewport_measured(vp_size) {
+            return;
+        }
+        let Some((doc_id, workspace_id, ids)) = self.pending_edgeless_focus.take() else {
+            return;
+        };
+        if self.mode != crate::PlaygroundMode::Edgeless
+            || self.active_doc_id() != Some(doc_id.as_str())
+            || self.document().workspace.room() != workspace_id
+        {
+            return;
+        }
+        let targets: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let Some(bounds) = self
+            .edgeless
+            .authoring
+            .world_aabb_for_ids(|id| targets.contains(id))
+        else {
+            return;
+        };
+        self.apply_edgeless_camera_fit(bounds, vp_size, cx);
+        window.request_animation_frame();
     }
 
     /// Visible world-space viewport `[x, y, w, h]` in Edgeless mode, or `None` in Page mode,
@@ -37,9 +222,14 @@ impl PlaygroundView {
         cx: &mut Context<Self>,
     ) {
         // A camera set against the measured pane supersedes its initial whole-board fit.
-        if self.embedded_probe.get().is_some() {
+        if self
+            .embedded_probe
+            .get()
+            .is_some_and(|(_, _, pw, ph)| pw > 0.0 && ph > 0.0)
+        {
             self.embedded_probe_initialized = true;
         }
+        self.pending_edgeless_focus = None;
         self.edgeless_camera_transition = None;
         self.edgeless_pan_fling = None;
         self.edgeless.set_camera(pan_x, pan_y, zoom);
@@ -48,6 +238,7 @@ impl PlaygroundView {
     }
 
     pub fn set_edgeless_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        self.pending_edgeless_focus = None;
         self.edgeless_camera_transition = None;
         let (vp_origin, vp_size) = self.canvas_rect_cached();
         self.edgeless.set_zoom_centered(
@@ -63,6 +254,7 @@ impl PlaygroundView {
     }
 
     pub fn set_edgeless_pan(&mut self, pan_x: f32, pan_y: f32, cx: &mut Context<Self>) {
+        self.pending_edgeless_focus = None;
         self.edgeless_camera_transition = None;
         self.edgeless.set_pan(pan_x, pan_y);
         self.clear_database_hover_fields();
@@ -109,6 +301,7 @@ impl PlaygroundView {
         let now_ms = self.now_ms(cx);
         self.touch_selection_menu_open = false;
         self.overlays.close_context_menu(now_ms);
+        self.pending_edgeless_focus = None;
         self.edgeless_camera_transition = None;
         self.edgeless_pan_fling = None;
         let delta = event.delta.pixel_delta(px(SCROLL_LINE));
@@ -144,6 +337,7 @@ impl PlaygroundView {
         if event.delta.abs() < 1e-6 {
             return;
         }
+        self.pending_edgeless_focus = None;
         self.edgeless_camera_transition = None;
         let (vp_origin, _) = self.canvas_rect_cached();
         let target_zoom = self.edgeless.camera.zoom * (1.0 + event.delta).max(0.05);
@@ -158,7 +352,10 @@ impl PlaygroundView {
 
 #[cfg(test)]
 mod tests {
-    use ui::{Modifiers, PlatformInput, ScrollDelta, ScrollEvent, TouchPhase, point, px};
+    use ui::{
+        KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseMoveEvent, PlatformInput,
+        ScrollDelta, ScrollEvent, TouchPhase, point, px, size,
+    };
 
     use crate::edgeless::edgeless_toolbar_tests::start_edgeless_toolbar_view;
 
@@ -212,5 +409,59 @@ mod tests {
             after_pan.zoom,
             after_zoom.zoom
         );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn pending_edgeless_focus_cancels_on_keyboard_zoom_middle_pan_and_zoom_bar_transition() {
+        let (_platform, app, win, hw) = start_edgeless_toolbar_view();
+        hw.request_frame();
+
+        app.update(|cx| {
+            win.update(cx, |v, window, cx| {
+                let pending = || Some(("doc".into(), "ws".into(), vec!["pending-target".into()]));
+
+                // 1. Keyboard zoom reset (`alt-0`) cancels pending deferred focus.
+                v.pending_edgeless_focus = pending();
+                let alt0 = KeyDownEvent {
+                    keystroke: Keystroke::parse("alt-0").expect("alt-0"),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                assert!(v.edgeless_key_down(&alt0, window, cx));
+                assert!(
+                    v.pending_edgeless_focus.is_none(),
+                    "alt-0 shortcut must clear pending_edgeless_focus"
+                );
+
+                // 2. Middle-button drag pan cancels pending deferred focus.
+                v.pending_edgeless_focus = pending();
+                v.edgeless.drag_pan_anchor = Some(point(px(200.0), px(200.0)));
+                let drag = MouseMoveEvent {
+                    position: point(px(260.0), px(230.0)),
+                    pressed_button: Some(MouseButton::Middle),
+                    modifiers: Modifiers::none(),
+                };
+                v.on_edgeless_pointer_move(&drag, window, cx);
+                assert!(
+                    v.pending_edgeless_focus.is_none(),
+                    "middle-button drag pan must clear pending_edgeless_focus"
+                );
+                v.edgeless.drag_pan_anchor = None;
+
+                // 3. Zoom bar animated camera transition cancels pending deferred focus.
+                v.pending_edgeless_focus = pending();
+                v.animate_edgeless_camera(
+                    size(px(800.0), px(600.0)),
+                    |cam| cam.zoom_at(1.25, point(px(400.0), px(300.0)), point(px(0.0), px(0.0))),
+                    cx,
+                );
+                assert!(
+                    v.pending_edgeless_focus.is_none(),
+                    "zoom bar transition must clear pending_edgeless_focus"
+                );
+            })
+        })
+        .expect("run cancellation assertions");
     }
 }

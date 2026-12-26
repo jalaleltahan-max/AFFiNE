@@ -258,6 +258,7 @@ impl PlaygroundView {
         compute_target: impl FnOnce(&mut EdgelessCamera),
         cx: &mut Context<Self>,
     ) {
+        self.pending_edgeless_focus = None;
         let now_ms = self.now_ms(cx);
         let current = match self.edgeless_camera_transition {
             Some(tr) => tr.camera_at(now_ms, vp_size),

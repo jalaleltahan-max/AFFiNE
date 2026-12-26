@@ -303,6 +303,8 @@ pub struct PlaygroundView {
     pub(crate) edgeless_scroll_zoom: bool,
     pub(crate) edgeless_presentation: edgeless::Presentation,
     pub(crate) edgeless_camera_transition: Option<edgeless::CameraTransition>,
+    /// Deferred `(doc_id, workspace_id, element_ids)` focus applied after the next Edgeless scene pass.
+    pub(crate) pending_edgeless_focus: Option<(String, String, Vec<String>)>,
     pub(crate) edgeless_shape_picker_presence: Option<edgeless::ShapePickerPresence>,
     /// Scroll offset of the Edgeless element toolbar `More` menu rows.
     pub(crate) edgeless_more_menu_scroll: f32,
@@ -496,6 +498,7 @@ impl PlaygroundView {
             edgeless: edgeless::EdgelessCanvasState::new(),
             edgeless_presentation: edgeless::Presentation::default(),
             edgeless_camera_transition: None,
+            pending_edgeless_focus: None,
             edgeless_shape_picker_presence: None,
             edgeless_more_menu_scroll: 0.0,
             edgeless_element_color_picker: None,
