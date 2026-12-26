@@ -626,7 +626,7 @@ fn try_splice_split(
         parent_path.depth(),
         assembled_paths,
     );
-    snap.lookup.reset_index();
+    snap.insert_lookup_children(parent_id, slot + 1, &[new_id]);
     if let Some((flavour, flags)) = edited_update {
         snap.lookup.update_trimmed_flag(edited_id, &flavour, flags);
     }
@@ -736,6 +736,7 @@ fn try_splice_merge(
     } else {
         None
     };
+    let removal = snap.prepare_remove_children(source_parent_id, source_slot, &[source_id]);
     let Some(source_parent) = resolve_node_mut(snap, &parent_path) else {
         return false;
     };
@@ -747,7 +748,7 @@ fn try_splice_merge(
         parent_path.depth(),
         assembled_paths,
     );
-    snap.lookup.reset_index();
+    snap.commit_remove_children(removal);
     if let Some((flavour, flags)) = target_update {
         snap.lookup.update_trimmed_flag(target_id, &flavour, flags);
     }
@@ -811,6 +812,27 @@ mod tests {
             let resolved = super::resolve_node_ref(&cached, path)
                 .unwrap_or_else(|| panic!("stale assembled_path for {id} at {label}"));
             assert_eq!(resolved.id, *id, "wrong path target for {id} at {label}");
+            let parent = cached.parent_of(id);
+            let expected = uncached.parent_of(id);
+            assert_eq!(
+                parent.map(|(node, slot)| (&node.id, slot)),
+                expected.map(|(node, slot)| (&node.id, slot)),
+                "{id} at {label}"
+            );
+            match (path, parent) {
+                (super::NodePath::Root(_), Some((parent, slot))) => {
+                    assert_eq!(
+                        path.child_slot_of(&cache.assembled_paths[&parent.id]),
+                        Some(slot),
+                        "{id} at {label}"
+                    );
+                    assert!(std::ptr::eq(resolved, &parent.children[slot]));
+                }
+                (super::NodePath::Root(_), None) => assert_eq!(path.depth(), 0, "{id} at {label}"),
+                (super::NodePath::Detached(..), parent) => {
+                    assert!(parent.is_none(), "{id} at {label}")
+                }
+            }
         }
         assert_eq!(
             cache.assembled_paths.len(),
@@ -872,6 +894,7 @@ mod tests {
     fn split_and_merge_splice_in_place_at_start_middle_end_and_cross_parent() -> DocResult {
         let mut page = seed_multi_note_page(120)?;
         let initial = verify_snapshot_and_paths(&page, "initial")?;
+        assert!(initial.ensure_indexed());
         let initial_ptr = Arc::as_ptr(&initial);
         drop(initial);
 
@@ -886,6 +909,7 @@ mod tests {
                     .is_some()
             );
             assert!(page.snapshot_cache_mut().pending_topology_patch.is_some());
+            assert!(page.read_page_snapshot_arc()?.has_live_index());
             let snap = verify_snapshot_and_paths(&page, &format!("split {target}"))?;
             assert_eq!(
                 Arc::as_ptr(&snap),
@@ -904,6 +928,7 @@ mod tests {
             let (_, commit) = page.merge_with_previous_text_block(target, source, "note", ts)?;
             assert!(commit.is_some());
             assert!(page.snapshot_cache_mut().pending_topology_patch.is_some());
+            assert!(page.read_page_snapshot_arc()?.has_live_index());
             let snap = verify_snapshot_and_paths(&page, &format!("merge {source}"))?;
             assert_eq!(
                 Arc::as_ptr(&snap),
@@ -924,6 +949,49 @@ mod tests {
         assert_eq!(Arc::as_ptr(&snap), initial_ptr);
         assert!(snap.block("p-last").is_none());
         drop(snap);
+        Ok(())
+    }
+
+    #[test]
+    fn split_indent_outdent_reorder_and_merge_keep_the_10k_lookup() -> DocResult {
+        use crate::read::block_lookup::assert_lookup_matches_walk;
+
+        let mut page = seed_multi_note_page(9_994)?;
+        let snap = page.read_page_snapshot_arc()?;
+        assert_eq!(snap.block_count(), 10_000);
+        assert!(snap.ensure_indexed());
+        let ptr = Arc::as_ptr(&snap);
+        drop(snap);
+        let builds = PageSnapshot::lookup_index_builds();
+        for step in 0..5 {
+            let ts = 1000 + step * 1000;
+            assert!(
+                match step {
+                    0 => page
+                        .split_text_block("p4999", "split", 4, para(""), ts)?
+                        .is_some(),
+                    1 => page
+                        .reparent_block("p5000", "note", "split", 0, ts)?
+                        .is_some(),
+                    2 => page.dedent_block("p5000", ts)?.is_some(),
+                    3 => page
+                        .reparent_block("p5000", "note", "note", 5003, ts)?
+                        .is_some(),
+                    _ => page
+                        .merge_with_previous_text_block("p4999", "split", "note", ts)?
+                        .1
+                        .is_some(),
+                },
+                "{step}"
+            );
+            let snap = page.read_page_snapshot_arc()?;
+            assert!(snap.has_live_index(), "{step}");
+            assert_eq!(Arc::as_ptr(&snap), ptr, "{step}");
+            assert_eq!(snap.lookup_parent_is_after_child("p5000"), step == 1);
+            assert_lookup_matches_walk(&snap);
+            assert_eq!(*snap, page.read_page_snapshot_uncached()?);
+        }
+        assert_eq!(PageSnapshot::lookup_index_builds(), builds);
         Ok(())
     }
 
@@ -1080,7 +1148,7 @@ mod tests {
     fn history_split_and_merge_splice_in_place_and_preserve_clean_topology() -> DocResult {
         use y_octo::{Any, TextAttributes, TextDeltaOp, TextInsert};
 
-        let mut page = seed_multi_note_page(40)?;
+        let mut page = seed_multi_note_page(120)?;
         // Add a paragraph with UTF-16 emoji, bold, link, and @reference marks.
         page.add_block("rich", para(""), Some("note"), Some(20), 2)?;
         let rich_delta = vec![
@@ -1117,6 +1185,7 @@ mod tests {
         page.apply_text_delta("rich", "prop:text", &rich_delta, 3)?;
 
         let warm = verify_snapshot_and_paths(&page, "initial history")?;
+        assert!(warm.ensure_indexed());
         let base_ptr = Arc::as_ptr(&warm);
         drop(warm);
 
@@ -1145,6 +1214,7 @@ mod tests {
                     "read_page_title must not consume pending_topology_patch at {label}"
                 );
             }
+            assert!(page.read_page_snapshot_arc()?.has_live_index(), "{label}");
             let snap = verify_snapshot_and_paths(page, label)?;
             assert_eq!(
                 Arc::as_ptr(&snap),

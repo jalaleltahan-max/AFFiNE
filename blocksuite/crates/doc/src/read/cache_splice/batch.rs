@@ -341,6 +341,7 @@ impl SnapshotReadCache {
         ) else {
             return Ok(false);
         };
+        let removal = snap.prepare_remove_children(parent_id, range.start, removed_ids);
         let Some(parent) = resolve_node_mut(snap, parent_path) else {
             return Ok(false);
         };
@@ -376,7 +377,7 @@ impl SnapshotReadCache {
             self.assembled_paths.remove(id);
             snap.lookup.remove_trimmed_flag(id);
         }
-        snap.lookup.reset_index();
+        snap.commit_remove_children(removal);
         if let Some((id, leaf)) = edited {
             snap.lookup
                 .update_trimmed_flag(id, &leaf.flavour, leaf.trimmed_flags);
@@ -438,8 +439,7 @@ mod tests {
                         page.add_block("descendant", para("nested"), Some("p9999"), None, 5)?;
                     }
                     let before = page.read_page_snapshot_arc()?;
-                    // Populate the lazy lookup before changing child paths.
-                    assert!(before.block(&format!("p{}", first + k)).is_some());
+                    assert!(before.ensure_indexed());
                     let ptr = Arc::as_ptr(&before);
                     let held = shared.then(|| Arc::clone(&before));
                     let old = shared.then(|| (*before).clone());
@@ -447,6 +447,9 @@ mod tests {
 
                     delete(&mut page, first, k, 100)?;
                     let label = format!("first={first}, k={k}, shared={shared}");
+                    if !shared {
+                        assert!(page.read_page_snapshot_arc()?.has_live_index(), "{label}");
+                    }
                     let after = verify_snapshot_and_paths(&page, &label)?;
                     assert_eq!(ptr == Arc::as_ptr(&after), !shared, "{label}");
                     assert_hits(&page, usize::from(!shared));

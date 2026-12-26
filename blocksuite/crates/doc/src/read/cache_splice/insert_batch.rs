@@ -504,7 +504,7 @@ impl SnapshotReadCache {
             parent_path.depth(),
             &mut self.assembled_paths,
         );
-        snap.lookup.reset_index();
+        snap.insert_lookup_children(parent_id, first, inserted_ids);
         for (id, flavour, bits) in &flags {
             snap.lookup.update_trimmed_flag(id, flavour, *bits);
         }
@@ -655,7 +655,7 @@ mod tests {
         const COUNT: usize = 120;
         let mid = format!("p{}", COUNT / 2);
         for anchor in ["p0", mid.as_str(), "p-last"] {
-            for k in [1, 49] {
+            for k in [1, 5, 49] {
                 // (label, from, end, head, anchor text changes)
                 for (mode, from, end, head, changed) in [
                     ("empty first line at end", None, None, "", false),
@@ -666,6 +666,7 @@ mod tests {
                     let mut page = load(COUNT, |_| Ok(()))?;
                     let slot = slot_of(&page, anchor)?;
                     let warm = page.read_page_snapshot_arc()?;
+                    assert!(warm.ensure_indexed());
                     let ptr = Arc::as_ptr(&warm);
                     let len = match anchor.strip_prefix('p') {
                         Some("-last") => "last line".len(),
@@ -682,6 +683,7 @@ mod tests {
                     {
                         assert_eq!(*anchor_changed, changed, "{label}");
                     }
+                    assert!(page.read_page_snapshot_arc()?.has_live_index(), "{label}");
                     let hot = cold_parity(&page, &label)?;
                     assert_eq!(Arc::as_ptr(&hot), ptr, "{label}");
                     assert_eq!(hits(&page), 1, "{label}");

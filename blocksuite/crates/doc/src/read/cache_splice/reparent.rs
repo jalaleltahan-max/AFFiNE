@@ -319,8 +319,8 @@ impl SnapshotReadCache {
                     depth,
                     &mut self.assembled_paths,
                 );
+                snap.reorder_lookup_child(old_parent_id, old_slot, new_slot);
             }
-            snap.lookup.reset_index();
             #[cfg(test)]
             {
                 self.reparent_splice_hits += 1;
@@ -369,6 +369,7 @@ impl SnapshotReadCache {
         let old_depth = old_path.depth();
         let new_depth = new_path.depth();
         let moved_path = new_path.child(new_slot);
+        let patch = snap.prepare_reparent_child(old_parent_id, new_parent_id, moved_id, old_slot);
         let outer = resolve_node_mut(snap, outer_path)?;
         let moved_child_id = self
             .leaves
@@ -392,8 +393,8 @@ impl SnapshotReadCache {
         // The inner parent changes at its end. Only the outer parent can have trailing paths.
         shift_trailing_sibling_paths(old_tail, old_slot, old_depth, &mut self.assembled_paths);
         shift_trailing_sibling_paths(new_tail, new_slot + 1, new_depth, &mut self.assembled_paths);
-        snap.lookup.reset_index();
         *self.assembled_paths.get_mut(moved_id)? = moved_path;
+        snap.commit_reparent_child(patch, moved_id, new_slot);
         #[cfg(test)]
         {
             self.reparent_splice_hits += 1;
@@ -450,7 +451,7 @@ mod tests {
                     let old = shared.then(|| (*before).clone());
                     let held = shared.then(|| Arc::clone(&before));
                     assert_eq!(before.block_count(), 10_000);
-                    assert!(before.block(moved).is_some());
+                    assert!(before.ensure_indexed());
                     drop(before);
                     let now = 100 + step as u64;
                     let commit = if indent {
@@ -460,6 +461,12 @@ mod tests {
                     };
                     assert!(commit.is_some());
                     assert!(page.snapshot_cache_mut().has_pending_topology_patch());
+                    if !shared {
+                        assert!(
+                            page.read_page_snapshot_arc()?.has_live_index(),
+                            "{moved}, step {step}"
+                        );
+                    }
                     let after = cold_parity(&page, moved)?;
                     assert_eq!(ptr == Arc::as_ptr(&after), !shared, "{moved}, step {step}");
                     hits += usize::from(!shared);
@@ -578,6 +585,7 @@ mod tests {
     fn same_parent_reorders_keep_snapshot_and_shift_nested_paths() -> DocResult {
         let mut page = seed_multi_note_page(9_994)?;
         let before = page.read_page_snapshot_arc()?;
+        assert!(before.ensure_indexed());
         let ptr = Arc::as_ptr(&before);
         drop(before);
 
@@ -587,6 +595,7 @@ mod tests {
                     .is_some()
             );
             assert!(page.snapshot_cache_mut().has_pending_topology_patch());
+            assert!(page.read_page_snapshot_arc()?.has_live_index());
             let after = cold_parity(&page, "same-parent reorder")?;
             assert_eq!(Arc::as_ptr(&after), ptr);
             assert_eq!(
