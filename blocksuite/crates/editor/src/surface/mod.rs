@@ -18,6 +18,10 @@ pub(crate) use commit_patch::SurfaceShapeCommitPatch;
 
 pub(crate) use connector::drag_indicator_path;
 pub use connector::{preview_connector_polyline, preview_curve_cubic, snap_connector_endpoint};
+pub(crate) use labels::{
+    GROUP_TITLE_PADDING_X, GroupTitleLayout, group_title_world_rect, layout_group_title,
+    measure_group_title_metrics,
+};
 pub use layout::{SurfaceLayout, layout_surface};
 pub(crate) use layout::{SurfaceSceneInput, layout_surface_in_doc};
 pub use mindmap::{

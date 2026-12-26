@@ -216,7 +216,9 @@ impl Content {
                 let mut ids = BTreeSet::new();
                 for item in state.authoring.painted_items.iter() {
                     visible = visible.union(edgeless::rotated_bounds(item.rect, item.rotate_deg));
-                    if let Some(title) = item.title_pill_rect {
+                    if item.kind == edgeless::SpatialItemKind::Frame
+                        && let Some(title) = item.title_pill_rect
+                    {
                         visible = visible.union(title);
                     }
                     if item.kind == edgeless::SpatialItemKind::SurfaceBlock

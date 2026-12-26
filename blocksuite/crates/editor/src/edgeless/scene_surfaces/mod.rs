@@ -1,19 +1,19 @@
 //! Surface layout caching, paint-order `SpatialItemInfo` assembly, group order cache, O(F) Frame pill updates,
-//! and live drag frames that patch the geometry of a copy of the cached items.
+//! O(G) Group zoom-invariant title pill updates, and live drag frames that patch the geometry of cached items.
+
+mod items;
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     rc::{Rc, Weak},
 };
 
-use blocksuite_playground_doc::read::{
-    BlockContent, BlockNode, NoteDisplayMode, SurfaceElementKind,
-};
+use blocksuite_playground_doc::read::BlockContent;
 use ui::Window;
 
 use crate::{
     PlaygroundTheme,
-    surface::{SurfaceLayout, SurfaceSceneInput, WorldBounds},
+    surface::{SurfaceLayout, SurfaceSceneInput, WorldBounds, group_title_world_rect},
 };
 
 use super::{
@@ -31,6 +31,15 @@ pub(super) fn empty_painted_items() -> Rc<[SpatialItemInfo]> {
     EMPTY_PAINTED_ITEMS.with(Rc::clone)
 }
 
+pub(super) struct GroupTitleMeta {
+    pub(super) slot: usize,
+    pub(super) id: String,
+    pub(super) title: String,
+    pub(super) untruncated_screen_w: f32,
+    pub(super) screen_h: f32,
+    pub(super) locked: bool,
+}
+
 pub(super) struct CachedSurfaces {
     pub(super) key: (u64, PlaygroundTheme, u64),
     pub(super) doc_id: String,
@@ -41,6 +50,8 @@ pub(super) struct CachedSurfaces {
     pub(super) painted_index_by_id: Rc<HashMap<String, usize>>,
     pub(super) slot_sources: Box<[PaintItem]>,
     frame_item_slots: Box<[(usize, usize)]>,
+    pub(super) group_titles: Rc<[GroupTitleMeta]>,
+    group_titles_zoom_bits: u32,
     spatial_counts: [usize; 4],
     pub(super) has_groups: bool,
     pub(super) live_painted_items: Option<Rc<[SpatialItemInfo]>>,
@@ -60,6 +71,7 @@ pub(super) struct ResolvedSurfaces {
     pub(super) base_order: Rc<[PaintItem]>,
     pub(super) painted_items: Rc<[SpatialItemInfo]>,
     pub(super) painted_index_by_id: Rc<HashMap<String, usize>>,
+    pub(super) group_titles: Rc<[GroupTitleMeta]>,
     pub(super) has_groups: bool,
 }
 
@@ -83,7 +95,68 @@ pub(super) fn surfaces_key_matches(
     })
 }
 
-/// Filter surface group entries by active hover and selection, reusing the cached slice on hit.
+fn write_group_title_pills(
+    items: &mut [SpatialItemInfo],
+    group_titles: &[GroupTitleMeta],
+    zoom: f32,
+) {
+    for meta in group_titles {
+        if let Some(item) = items.get_mut(meta.slot) {
+            item.title_pill_rect = (!meta.locked && meta.untruncated_screen_w > 0.0).then(|| {
+                group_title_world_rect(item.rect, meta.untruncated_screen_w, meta.screen_h, zoom)
+            });
+        }
+    }
+}
+
+/// Sync Group `title_pill_rect` entries in-place on `state.surfaces.painted_items` when camera
+/// `zoom` changes after `prepare_edgeless_scene` (e.g. initial `fit_to_bounds`).
+pub(super) fn sync_group_title_pills_for_zoom(state: &mut EdgelessCanvasState) {
+    let zoom = state.camera.zoom.max(0.1);
+    let zoom_bits = zoom.to_bits();
+    let needs_sync = state
+        .surfaces
+        .as_ref()
+        .is_some_and(|c| !c.group_titles.is_empty() && c.group_titles_zoom_bits != zoom_bits);
+    if !needs_sync {
+        return;
+    }
+    let mut prepared = state.prepared_scene.take();
+    if let (Some(prep), Some(cached)) = (prepared.as_mut(), state.surfaces.as_ref())
+        && Rc::ptr_eq(&prep.painted_items, &cached.painted_items)
+    {
+        prep.painted_items = empty_painted_items();
+    }
+    let Some(cached) = state.surfaces.as_mut() else {
+        state.prepared_scene = prepared;
+        return;
+    };
+    state.authoring.painted_items = empty_painted_items();
+    state.authoring.painted_index_owner = None;
+    let saved_aabbs = state
+        .authoring
+        .take_polyline_aabbs_if_owner(&cached.painted_items);
+    let items = Rc::make_mut(&mut cached.painted_items);
+    write_group_title_pills(items, &cached.group_titles, zoom);
+    cached.group_titles_zoom_bits = zoom_bits;
+    if let Some(aabbs) = saved_aabbs {
+        state
+            .authoring
+            .restore_polyline_aabbs(&cached.painted_items, aabbs);
+    }
+    state.authoring.set_painted_items(
+        Rc::clone(&cached.painted_items),
+        Rc::clone(&cached.painted_index_by_id),
+    );
+    if let Some(prep) = prepared.as_mut() {
+        prep.painted_items = Rc::clone(&cached.painted_items);
+        prep.key.zoom_bits = zoom_bits;
+    }
+    state.prepared_scene = prepared;
+}
+
+/// Filter surface group entries by active hover, selection, and direct child selection
+/// (`element-renderer.ts:26-41`), reusing the cached slice on hit.
 pub(super) fn resolve_group_order(
     state: &mut EdgelessCanvasState,
     surfaces: &[SurfaceLayout],
@@ -113,7 +186,11 @@ pub(super) fn resolve_group_order(
             PaintItem::Surface(l, i) => surfaces
                 .get(l)
                 .and_then(|layout| layout.group_id(i))
-                .is_none_or(|id| hovered == Some(id) || authoring.selection.contains(id)),
+                .is_none_or(|id| {
+                    hovered == Some(id)
+                        || authoring.selection.contains(id)
+                        || authoring.selection_contains_group_child(id)
+                }),
             _ => true,
         })
         .collect();
@@ -131,237 +208,57 @@ fn sync_frame_title_pills(
     cached: &mut CachedSurfaces,
     authoring: &mut EdgelessAuthoringState,
     frames: &[PaintFrame],
+    zoom: f32,
 ) {
-    let changed = cached.frame_item_slots.iter().any(|&(slot, fi)| {
+    let zoom = zoom.max(0.1);
+    let zoom_bits = zoom.to_bits();
+    let frames_changed = cached.frame_item_slots.iter().any(|&(slot, fi)| {
         cached.painted_items.get(slot).is_some_and(|item| {
             frames.get(fi).is_some_and(|f| {
                 item.title_pill_rect != (!f.title_hidden).then_some(f.title_pill_rect)
             })
         })
     });
-    if !changed {
+    let groups_changed =
+        !cached.group_titles.is_empty() && cached.group_titles_zoom_bits != zoom_bits;
+    if !frames_changed && !groups_changed {
         return;
     }
     authoring.painted_items = empty_painted_items();
     authoring.painted_index_owner = None;
     let saved_aabbs = authoring.take_polyline_aabbs_if_owner(&cached.painted_items);
     let items = Rc::make_mut(&mut cached.painted_items);
-    for &(slot, fi) in &cached.frame_item_slots {
-        if let (Some(item), Some(f)) = (items.get_mut(slot), frames.get(fi)) {
-            item.title_pill_rect = (!f.title_hidden).then_some(f.title_pill_rect);
+    if frames_changed {
+        for &(slot, fi) in &cached.frame_item_slots {
+            if let (Some(item), Some(f)) = (items.get_mut(slot), frames.get(fi)) {
+                item.title_pill_rect = (!f.title_hidden).then_some(f.title_pill_rect);
+            }
         }
+    }
+    if groups_changed {
+        write_group_title_pills(items, &cached.group_titles, zoom);
+        cached.group_titles_zoom_bits = zoom_bits;
     }
     if let Some(aabbs) = saved_aabbs {
         authoring.restore_polyline_aabbs(&cached.painted_items, aabbs);
     }
 }
 
-/// Update cached Frame `title_pill_rect` slots in O(F) during the zoom fast path.
+/// Update cached Frame and Group `title_pill_rect` slots in O(F + G) during the zoom fast path.
 pub(super) fn update_cached_frame_pills_for_zoom(
     state: &mut EdgelessCanvasState,
     frames: &[PaintFrame],
 ) -> Option<(Rc<[SpatialItemInfo]>, Rc<HashMap<String, usize>>)> {
+    let zoom = state.camera.zoom;
     let cached = state.surfaces.as_mut()?;
     if cached.spatial_counts[0] != frames.len() {
         return None;
     }
-    sync_frame_title_pills(cached, &mut state.authoring, frames);
+    sync_frame_title_pills(cached, &mut state.authoring, frames, zoom);
     Some((
         Rc::clone(&cached.painted_items),
         Rc::clone(&cached.painted_index_by_id),
     ))
-}
-
-type SlotGeom = (WorldRect, f32, f32, f32, Option<WorldRect>);
-
-fn slot_geom(i: &SpatialItemInfo) -> SlotGeom {
-    (
-        i.rect,
-        i.rotate_deg,
-        i.scale,
-        i.stroke_width,
-        i.title_pill_rect,
-    )
-}
-
-fn set_slot_geom(item: &mut SpatialItemInfo, geom: SlotGeom) {
-    (item.rect, item.rotate_deg, item.scale) = (geom.0, geom.1, geom.2);
-    (item.stroke_width, item.title_pill_rect) = (geom.3, geom.4);
-}
-
-/// Patch the live copy of the cached items for a drag frame in O(N) compares and O(K) writes.
-/// The cached items stay clean: each frame first restores the slots that the last frame changed.
-fn patch_live_items(
-    cached: &mut CachedSurfaces,
-    authoring: &mut EdgelessAuthoringState,
-    layouts: &[SurfaceLayout],
-    live_overrides: &BTreeMap<String, LiveGeomOverride>,
-    slices: &SpatialSceneSlices<'_>,
-) -> Option<Rc<[SpatialItemInfo]>> {
-    if layouts.len() != cached.layouts.len()
-        || cached.slot_sources.len() != cached.painted_items.len()
-        || !(layouts.iter().zip(cached.layouts.iter())).all(|(a, b)| a.item_ids().eq(b.item_ids()))
-    {
-        return None;
-    }
-    authoring.painted_items = empty_painted_items();
-    authoring.painted_index_owner = None;
-    let clean = &cached.painted_items;
-    let mut live = (cached.live_painted_items.take()).unwrap_or_else(|| Rc::clone(clean));
-    let saved_aabbs = authoring.take_polyline_aabbs_if_owner(&live);
-    let items = Rc::make_mut(&mut live);
-    let mut polyline_changed = false;
-    for slot in cached.live_dirty_slots.drain(..) {
-        if let (Some(item), Some(base)) = (items.get_mut(slot), clean.get(slot)) {
-            set_slot_geom(item, slot_geom(base));
-            if item.polyline != base.polyline {
-                item.polyline.clone_from(&base.polyline);
-                polyline_changed = true;
-            }
-        }
-    }
-    for (slot, (&source, base)) in cached.slot_sources.iter().zip(clean.iter()).enumerate() {
-        let mut geom = slot_geom(base);
-        let mut polyline = None;
-        match source {
-            PaintItem::Frame(i) => {
-                let f = slices.frames.get(i)?;
-                (geom.0, geom.4) = (f.rect, (!f.title_hidden).then_some(f.title_pill_rect));
-            }
-            PaintItem::Note(i) => {
-                let n = slices.notes.get(i)?;
-                (geom.0, geom.2) = (n.rect, n.scale);
-            }
-            PaintItem::Text(i) => {
-                let t = slices.texts.get(i)?;
-                (geom.0, geom.1, geom.2) = (t.rect, t.rotate_deg, t.scale);
-            }
-            PaintItem::SurfaceBlock(i) => {
-                let b = slices.surface_blocks.get(i)?;
-                (geom.0, geom.1, geom.2) = (b.rect, b.rotate_deg, b.scale);
-            }
-            PaintItem::Surface(l, i) => {
-                let (layout, clean_layout) = (layouts.get(l)?, cached.layouts.get(l)?);
-                let ov = live_overrides.get(base.id.as_str());
-                let [x, y, w, h] = layout.item_local_xywh(i);
-                geom.0 = match (ov, base.kind) {
-                    (Some(o), _) => o.rect,
-                    (None, SpatialItemKind::Connector) => world_rect(layout.item_bounds(i)),
-                    (None, SpatialItemKind::Group) if layout.group_id(i).is_none() => {
-                        world_rect(layout.item_bounds(i))
-                    }
-                    (None, _) => WorldRect::new(x as f32, y as f32, w as f32, h as f32),
-                };
-                geom.1 = ov.and_then(|o| o.rotate_deg).unwrap_or(base.rotate_deg);
-                geom.3 = layout.item_stroke_width(i);
-                geom.4 = layout.group_pill(i).map(world_rect);
-                let points = layout.item_polyline(i);
-                polyline = (!std::ptr::eq(points, clean_layout.item_polyline(i))
-                    && points != base.polyline.as_slice())
-                .then_some(points);
-            }
-        }
-        if geom == slot_geom(base) && polyline.is_none() {
-            continue;
-        }
-        let item = items.get_mut(slot)?;
-        set_slot_geom(item, geom);
-        if let Some(points) = polyline {
-            item.polyline.clear();
-            item.polyline.extend_from_slice(points);
-            polyline_changed = true;
-        }
-        cached.live_dirty_slots.push(slot);
-    }
-    if !polyline_changed && let Some(aabbs) = saved_aabbs {
-        authoring.restore_polyline_aabbs(&live, aabbs);
-    }
-    cached.live_painted_items = Some(Rc::clone(&live));
-    Some(live)
-}
-
-fn spatial_item_id<'a>(slices: &SpatialSceneSlices<'a>, item: PaintItem) -> Option<&'a str> {
-    match item {
-        PaintItem::Frame(i) => slices.frames.get(i).map(|f| f.id.as_str()),
-        PaintItem::Note(i) => slices.notes.get(i).map(|n| n.id.as_str()),
-        PaintItem::Text(i) => slices.texts.get(i).map(|t| t.id.as_str()),
-        PaintItem::SurfaceBlock(i) => slices.surface_blocks.get(i).map(|b| b.id.as_str()),
-        PaintItem::Surface(_, _) => None,
-    }
-}
-
-fn block_spatial_item(
-    id: &str,
-    kind: SpatialItemKind,
-    rect: WorldRect,
-    rotate_deg: f32,
-    index: &str,
-    scale: f32,
-    frame_children: Vec<String>,
-    parent_group_id: Option<String>,
-    title_pill_rect: Option<WorldRect>,
-    locked: bool,
-) -> SpatialItemInfo {
-    SpatialItemInfo {
-        id: id.to_owned(),
-        kind,
-        shape_type: None,
-        surface_id: None,
-        rect,
-        rotate_deg,
-        index: index.to_owned(),
-        scale,
-        stroke_width: 1.0,
-        polyline: Vec::new(),
-        frame_children,
-        group_children: Vec::new(),
-        parent_group_id,
-        title_pill_rect,
-        locked,
-        in_mindmap: false,
-    }
-}
-
-fn reconstruct_spatial_order(root: &BlockNode, slices: &SpatialSceneSlices<'_>) -> Vec<PaintItem> {
-    let total =
-        slices.frames.len() + slices.notes.len() + slices.texts.len() + slices.surface_blocks.len();
-    let mut order = Vec::with_capacity(total);
-    let (mut fi, mut ni, mut ti, mut si) = (0usize, 0usize, 0usize, 0usize);
-    for child in spatial_blocks(root) {
-        match &child.content {
-            BlockContent::Frame { xywh, .. }
-                if parse_xywh(xywh).is_some() && fi < slices.frames.len() =>
-            {
-                order.push(PaintItem::Frame(fi));
-                fi += 1;
-            }
-            BlockContent::Note {
-                display_mode,
-                hidden: false,
-                ..
-            } if *display_mode != NoteDisplayMode::DocOnly && ni < slices.notes.len() => {
-                order.push(PaintItem::Note(ni));
-                ni += 1;
-            }
-            BlockContent::EdgelessText { xywh }
-                if parse_xywh(xywh).is_some() && ti < slices.texts.len() =>
-            {
-                order.push(PaintItem::Text(ti));
-                ti += 1;
-            }
-            _ if is_spatial_surface_block(child)
-                && slices
-                    .surface_blocks
-                    .get(si)
-                    .is_some_and(|b| b.id == child.id) =>
-            {
-                order.push(PaintItem::SurfaceBlock(si));
-                si += 1;
-            }
-            _ => {}
-        }
-    }
-    order
 }
 
 pub(super) fn resolve_surfaces_and_items(
@@ -372,6 +269,7 @@ pub(super) fn resolve_surfaces_and_items(
     slices: &SpatialSceneSlices<'_>,
 ) -> ResolvedSurfaces {
     let key = (input.doc_rev, input.theme, input.env_rev);
+    let zoom = state.camera.zoom.max(0.1);
     let has_live_overrides = !live_overrides.is_empty();
     let spatial_counts = [
         slices.frames.len(),
@@ -420,12 +318,13 @@ pub(super) fn resolve_surfaces_and_items(
     {
         cached.live_painted_items = None;
         cached.live_dirty_slots.clear();
-        sync_frame_title_pills(cached, &mut state.authoring, slices.frames);
+        sync_frame_title_pills(cached, &mut state.authoring, slices.frames, zoom);
         return ResolvedSurfaces {
             layouts: Rc::clone(&cached.layouts),
             base_order: Rc::clone(&cached.order),
             painted_items: Rc::clone(&cached.painted_items),
             painted_index_by_id: Rc::clone(&cached.painted_index_by_id),
+            group_titles: Rc::clone(&cached.group_titles),
             has_groups: cached.has_groups,
         };
     }
@@ -470,12 +369,13 @@ pub(super) fn resolve_surfaces_and_items(
     if has_live_overrides
         && same_scene_rev
         && let Some(cached) = state.surfaces.as_mut()
-        && let Some(painted_items) = patch_live_items(
+        && let Some(painted_items) = items::patch_live_items(
             cached,
             &mut state.authoring,
             &layouts,
             live_overrides,
             slices,
+            zoom,
         )
     {
         return ResolvedSurfaces {
@@ -483,6 +383,7 @@ pub(super) fn resolve_surfaces_and_items(
             base_order: Rc::clone(&cached.order),
             painted_items,
             painted_index_by_id: Rc::clone(&cached.painted_index_by_id),
+            group_titles: Rc::clone(&cached.group_titles),
             has_groups: cached.has_groups,
         };
     }
@@ -495,13 +396,13 @@ pub(super) fn resolve_surfaces_and_items(
             let spatial_items: &[PaintItem] = match slices.spatial_order {
                 Some(items) => items,
                 None => {
-                    owned_order = reconstruct_spatial_order(root, slices);
+                    owned_order = items::reconstruct_spatial_order(root, slices);
                     &owned_order
                 }
             };
             let items = spatial_items
                 .iter()
-                .filter_map(|&item| Some((spatial_item_id(slices, item)?, item)))
+                .filter_map(|&item| Some((items::spatial_item_id(slices, item)?, item)))
                 .chain(layouts.iter().enumerate().flat_map(|(l, layout)| {
                     layout
                         .item_ids()
@@ -513,250 +414,17 @@ pub(super) fn resolve_surfaces_and_items(
         .unwrap_or_default()
         .into();
 
-    state.authoring.image_ids.clear();
-    state.authoring.mindmap_branches.clear();
-    let mut built_items = Vec::with_capacity(order.len());
-    let mut painted_index_map = HashMap::with_capacity(order.len());
-    let mut frame_item_slots = Vec::with_capacity(slices.frames.len());
-    let mut slot_sources = Vec::with_capacity(order.len());
-    let mut has_groups = false;
-
-    let surface_elements = surface_nodes
-        .iter()
-        .map(|(_, elements)| elements.iter().map(|e| (e.id.as_str(), e)).collect())
-        .collect::<Vec<HashMap<_, _>>>();
-    let mut direct_parent_group: HashMap<&str, &str> = HashMap::new();
-    let mut mindmap_of_node: HashMap<&str, (&str, bool)> = HashMap::new();
-    let mut locked_group_ids: HashSet<&str> = HashSet::new();
-    for (_, elements) in &surface_nodes {
-        for el in *elements {
-            match &el.kind {
-                SurfaceElementKind::Group { children, .. } => {
-                    if el.locked_by_self {
-                        locked_group_ids.insert(el.id.as_str());
-                    }
-                    for cid in children {
-                        direct_parent_group.insert(cid.as_str(), el.id.as_str());
-                    }
-                }
-                SurfaceElementKind::Mindmap(mm) => {
-                    state.authoring.record_mindmap_branches(mm);
-                    for nid in mm.nodes.keys() {
-                        mindmap_of_node.insert(nid.as_str(), (el.id.as_str(), el.locked_by_self));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let has_locked_ancestor_group = |id: &str| -> bool {
-        let mut cur = direct_parent_group.get(id).copied();
-        for _ in 0..=16 {
-            let Some(gid) = cur else { break };
-            if locked_group_ids.contains(gid) {
-                return true;
-            }
-            cur = direct_parent_group.get(gid).copied().filter(|n| *n != gid);
-        }
-        false
-    };
-    let resolve_outermost_group = |id: &str| -> Option<String> {
-        let mut cur = *direct_parent_group.get(id)?;
-        let mut depth = 0;
-        while let Some(&next) = direct_parent_group.get(cur) {
-            if next == cur || depth >= 16 {
-                break;
-            }
-            cur = next;
-            depth += 1;
-        }
-        Some(cur.to_string())
-    };
-    let need_live_ids = slices
-        .frames
-        .iter()
-        .any(|f| f.frame_children.iter().any(|cid| cid != &f.id));
-    let live_ids: HashSet<&str> = if !need_live_ids {
-        HashSet::new()
-    } else {
-        let s = input.snapshot;
-        s.root
-            .iter()
-            .chain(&s.detached)
-            .flat_map(BlockNode::walk)
-            .map(|b| b.id.as_str())
-            .chain(surface_elements.iter().flat_map(|m| m.keys().copied()))
-            .collect()
-    };
-
-    for item in order.iter() {
-        match *item {
-            PaintItem::Frame(i) => {
-                let Some(f) = slices.frames.get(i) else {
-                    continue;
-                };
-                let slot = built_items.len();
-                frame_item_slots.push((slot, i));
-                painted_index_map.insert(f.id.clone(), slot);
-                let frame_children = (f.frame_children.iter())
-                    .filter(|cid| need_live_ids && *cid != &f.id && live_ids.contains(cid.as_str()))
-                    .cloned()
-                    .collect();
-                built_items.push(block_spatial_item(
-                    &f.id,
-                    SpatialItemKind::Frame,
-                    f.rect,
-                    0.0,
-                    &f.index,
-                    1.0,
-                    frame_children,
-                    resolve_outermost_group(&f.id),
-                    (!f.title_hidden).then_some(f.title_pill_rect),
-                    f.locked || has_locked_ancestor_group(&f.id),
-                ));
-            }
-            PaintItem::Note(i) => {
-                let Some(n) = slices.notes.get(i) else {
-                    continue;
-                };
-                painted_index_map.insert(n.id.clone(), built_items.len());
-                built_items.push(block_spatial_item(
-                    &n.id,
-                    SpatialItemKind::Note,
-                    n.rect,
-                    0.0,
-                    &n.index,
-                    n.scale,
-                    Vec::new(),
-                    resolve_outermost_group(&n.id),
-                    None,
-                    n.locked || has_locked_ancestor_group(&n.id),
-                ));
-            }
-            PaintItem::Text(i) => {
-                let Some(t) = slices.texts.get(i) else {
-                    continue;
-                };
-                painted_index_map.insert(t.id.clone(), built_items.len());
-                let locked = input
-                    .snapshot
-                    .block(&t.id)
-                    .is_some_and(|n| prop_bool(n, "prop:lockedBySelf", false))
-                    || has_locked_ancestor_group(&t.id);
-                built_items.push(block_spatial_item(
-                    &t.id,
-                    SpatialItemKind::EdgelessText,
-                    t.rect,
-                    t.rotate_deg,
-                    &t.index,
-                    t.scale,
-                    Vec::new(),
-                    resolve_outermost_group(&t.id),
-                    None,
-                    locked,
-                ));
-            }
-            PaintItem::SurfaceBlock(i) => {
-                let (Some(b), Some(&(_, locked, is_image))) = (
-                    slices.surface_blocks.get(i),
-                    slices.surface_block_flags.get(i),
-                ) else {
-                    continue;
-                };
-                if is_image {
-                    state.authoring.image_ids.insert(b.id.clone());
-                }
-                painted_index_map.insert(b.id.clone(), built_items.len());
-                built_items.push(block_spatial_item(
-                    &b.id,
-                    SpatialItemKind::SurfaceBlock,
-                    b.rect,
-                    b.rotate_deg,
-                    &b.index,
-                    b.scale,
-                    Vec::new(),
-                    resolve_outermost_group(&b.id),
-                    None,
-                    locked || has_locked_ancestor_group(&b.id),
-                ));
-            }
-            PaintItem::Surface(l, i) => {
-                let (Some(layout), Some(&(surface_id, _)), Some(el_map)) = (
-                    layouts.get(l),
-                    surface_nodes.get(l),
-                    surface_elements.get(l),
-                ) else {
-                    continue;
-                };
-                let id = layout.item_id(i);
-                let Some(el) = el_map.get(id) else {
-                    continue;
-                };
-                let bounds_rect = world_rect(layout.item_bounds(i));
-                let [lx, ly, lw, lh] = layout.item_local_xywh(i);
-                let local_rect = WorldRect::new(lx as f32, ly as f32, lw as f32, lh as f32);
-                let (kind, rect) = match &el.kind {
-                    SurfaceElementKind::Shape(_) => (SpatialItemKind::Shape, local_rect),
-                    SurfaceElementKind::Connector(_) => (SpatialItemKind::Connector, bounds_rect),
-                    SurfaceElementKind::Brush(_) => (SpatialItemKind::Brush, local_rect),
-                    SurfaceElementKind::Highlighter(_) => {
-                        (SpatialItemKind::Highlighter, local_rect)
-                    }
-                    SurfaceElementKind::Text(_) => (SpatialItemKind::SurfaceText, local_rect),
-                    SurfaceElementKind::Group { .. } => {
-                        has_groups = true;
-                        (SpatialItemKind::Group, local_rect)
-                    }
-                    SurfaceElementKind::Mindmap(_) => {
-                        has_groups = true;
-                        (SpatialItemKind::Group, bounds_rect)
-                    }
-                    SurfaceElementKind::Unknown { .. } => continue,
-                };
-                let final_rect = live_overrides.get(id).map_or(rect, |o| o.rect);
-                let final_rot = live_overrides
-                    .get(id)
-                    .and_then(|o| o.rotate_deg)
-                    .unwrap_or(el.rotate as f32);
-                let group_children = match &el.kind {
-                    SurfaceElementKind::Group { children, .. } => children.clone(),
-                    _ => Vec::new(),
-                };
-                painted_index_map.insert(el.id.clone(), built_items.len());
-                built_items.push(SpatialItemInfo {
-                    id: el.id.clone(),
-                    kind,
-                    shape_type: match &el.kind {
-                        SurfaceElementKind::Shape(s) => Some(s.shape_type),
-                        _ => None,
-                    },
-                    surface_id: Some(surface_id.to_string()),
-                    rect: final_rect,
-                    rotate_deg: final_rot,
-                    index: el.index.clone(),
-                    scale: 1.0,
-                    stroke_width: layout.item_stroke_width(i),
-                    polyline: layout.item_polyline(i).to_vec(),
-                    frame_children: Vec::new(),
-                    group_children,
-                    parent_group_id: resolve_outermost_group(&el.id),
-                    title_pill_rect: layout.group_pill(i).map(world_rect),
-                    locked: el.locked_by_self
-                        || has_locked_ancestor_group(&el.id)
-                        || mindmap_of_node.get(el.id.as_str()).is_some_and(
-                            |&(mm_id, mm_locked)| mm_locked || has_locked_ancestor_group(mm_id),
-                        ),
-                    in_mindmap: mindmap_of_node.contains_key(el.id.as_str()),
-                });
-            }
-        }
-        if built_items.len() > slot_sources.len() {
-            slot_sources.push(*item);
-        }
-    }
-
-    let painted_items: Rc<[SpatialItemInfo]> = built_items.into();
-    let painted_index_by_id = Rc::new(painted_index_map);
+    let built = items::build_painted_items(
+        &mut state.authoring,
+        input,
+        window,
+        zoom,
+        live_overrides,
+        slices,
+        &surface_nodes,
+        &layouts,
+        &order,
+    );
     if !has_live_overrides {
         state.surfaces = Some(CachedSurfaces {
             key,
@@ -764,12 +432,14 @@ pub(super) fn resolve_surfaces_and_items(
             external,
             layouts: Rc::clone(&layouts),
             order: Rc::clone(&order),
-            painted_items: Rc::clone(&painted_items),
-            painted_index_by_id: Rc::clone(&painted_index_by_id),
-            slot_sources: slot_sources.into_boxed_slice(),
-            frame_item_slots: frame_item_slots.into_boxed_slice(),
+            painted_items: Rc::clone(&built.painted_items),
+            painted_index_by_id: Rc::clone(&built.painted_index_by_id),
+            slot_sources: built.slot_sources,
+            frame_item_slots: built.frame_item_slots,
+            group_titles: Rc::clone(&built.group_titles),
+            group_titles_zoom_bits: zoom.to_bits(),
             spatial_counts,
-            has_groups,
+            has_groups: built.has_groups,
             live_painted_items: None,
             live_dirty_slots: Vec::new(),
         });
@@ -777,9 +447,10 @@ pub(super) fn resolve_surfaces_and_items(
     ResolvedSurfaces {
         layouts,
         base_order: order,
-        painted_items,
-        painted_index_by_id,
-        has_groups,
+        painted_items: built.painted_items,
+        painted_index_by_id: built.painted_index_by_id,
+        group_titles: built.group_titles,
+        has_groups: built.has_groups,
     }
 }
 
@@ -896,6 +567,8 @@ mod tests {
             painted_index_by_id,
             slot_sources: Box::new([]),
             frame_item_slots: vec![(0, 0)].into_boxed_slice(),
+            group_titles: Rc::from([]),
+            group_titles_zoom_bits: 1.0_f32.to_bits(),
             spatial_counts: [1, 0, 0, 0],
             has_groups: false,
             live_painted_items: None,
@@ -1584,6 +1257,394 @@ mod tests {
                     let cached = state.surfaces.as_ref().unwrap();
                     assert!(
                         cached.live_painted_items.is_none() && cached.live_dirty_slots.is_empty()
+                    );
+                }
+                cx.new(|_| ui::Empty)
+            })
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn zero_frame_group_zoom_then_surface_geom_patch_keeps_single_source_painted_items() {
+        use crate::FormFactor;
+        use crate::edgeless::{PendingSurfaceGeomPatch, prepare_edgeless_scene};
+        use blocksuite_playground_doc::{
+            schema::{BlockSpec, SurfaceElementSpec},
+            session::PageDocSession,
+        };
+        use y_octo::{Any, SessionValue};
+
+        let mut session = PageDocSession::new("doc-zfg", 71).unwrap();
+        session
+            .add_block(
+                "root",
+                BlockSpec::Page {
+                    title: "Zero Frame Group".into(),
+                },
+                None,
+                None,
+                1,
+            )
+            .unwrap();
+        session
+            .add_block("surf", BlockSpec::Surface, Some("root"), None, 2)
+            .unwrap();
+        session
+            .add_surface_element(
+                "surf",
+                "s1",
+                "a0",
+                SurfaceElementSpec::Shape {
+                    shape_type: "rect".into(),
+                    xywh: "[40,80,120,80]".into(),
+                    seed: 1,
+                    filled: true,
+                    text: Some("Grouped".into()),
+                },
+                3,
+            )
+            .unwrap();
+        session
+            .add_surface_element(
+                "surf",
+                "g0",
+                "a1",
+                SurfaceElementSpec::Group {
+                    seed: 2,
+                    title: "Group zero".into(),
+                    children: vec!["s1".into()],
+                },
+                4,
+            )
+            .unwrap();
+        session
+            .add_surface_element(
+                "surf",
+                "s2",
+                "a2",
+                SurfaceElementSpec::Shape {
+                    shape_type: "rect".into(),
+                    xywh: "[300,80,100,80]".into(),
+                    seed: 3,
+                    filled: true,
+                    text: Some("Free".into()),
+                },
+                5,
+            )
+            .unwrap();
+        let snap1 = session.read_page_snapshot().unwrap();
+        let rect_old = WorldRect::new(300.0, 80.0, 100.0, 80.0);
+        let rect_new = WorldRect::new(560.0, 220.0, 100.0, 80.0);
+        session
+            .set_surface_element_field(
+                "surf",
+                "s2",
+                "xywh",
+                SessionValue::Any(Any::String("[560,220,100,80]".into())),
+                6,
+            )
+            .unwrap();
+        let snap2 = session.read_page_snapshot().unwrap();
+
+        let platform = HeadlessPlatform::new(640, 480, 1.0);
+        let app = Application::with_platform(platform).run_embedded(|cx| {
+            crate::register_bundled_fonts(cx).unwrap();
+        });
+        app.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                let palette = PlaygroundTheme::Light.palette();
+                let page_titles = BTreeMap::new();
+                let images = HashMap::new();
+                let make_input = |snapshot, doc_rev| EdgelessRenderInput {
+                    snapshot,
+                    doc_rev,
+                    env_rev: 1,
+                    preview_rev: 0,
+                    preedit_nonce: 0,
+                    theme: PlaygroundTheme::Light,
+                    palette: &palette,
+                    page_titles: &page_titles,
+                    images: &images,
+                    pdf_previews: None,
+                    audio_paints: None,
+                    doc_directory: None,
+                    viewport_width: 640.0,
+                    viewport_height: 480.0,
+                    direction: ui::Direction::Ltr,
+                    locale: ui_i18n::Locale::En,
+                    form_factor: FormFactor::Desktop,
+                    utc_offset_minutes: 0,
+                    utc_offset_at: None,
+                    editing_selection: None,
+                    local_collapsed: None,
+                    default_code_line_numbers: None,
+                };
+
+                let mut state = EdgelessCanvasState::new();
+                state.camera.zoom = 1.0;
+                drop(prepare_edgeless_scene(
+                    &mut state,
+                    &make_input(&snap1, 1),
+                    window,
+                ));
+                state.camera.zoom = 0.5;
+                drop(prepare_edgeless_scene(
+                    &mut state,
+                    &make_input(&snap1, 1),
+                    window,
+                ));
+                state.pending_surface_geom_patch = Some(PendingSurfaceGeomPatch {
+                    surface_id: "surf".into(),
+                    from_doc_rev: 1,
+                    to_doc_rev: 2,
+                    element_ids: vec!["s2".into()].into(),
+                });
+                for step in ["commit", "next"] {
+                    drop(prepare_edgeless_scene(
+                        &mut state,
+                        &make_input(&snap2, 2),
+                        window,
+                    ));
+                    assert_eq!(
+                        state.authoring.painted_item("s2").unwrap().rect,
+                        rect_new,
+                        "{step}: s2 rect must reflect patched position"
+                    );
+                    assert_ne!(
+                        state
+                            .authoring
+                            .hit_test_world(rect_old.center().0, rect_old.center().1, 0.5)
+                            .map(|i| i.id.as_str()),
+                        Some("s2"),
+                        "{step}: old center must not hit s2"
+                    );
+                    assert_eq!(
+                        state
+                            .authoring
+                            .hit_test_world(rect_new.center().0, rect_new.center().1, 0.5)
+                            .map(|i| i.id.as_str()),
+                        Some("s2"),
+                        "{step}: new center must hit s2"
+                    );
+                    assert!(
+                        Rc::ptr_eq(
+                            &state.authoring.painted_items,
+                            &state.surfaces.as_ref().unwrap().painted_items,
+                        ),
+                        "{step}: authoring and cached surfaces must share one Rc"
+                    );
+                }
+
+                let mut cold = EdgelessCanvasState::new();
+                cold.camera.zoom = 0.5;
+                drop(prepare_edgeless_scene(
+                    &mut cold,
+                    &make_input(&snap2, 2),
+                    window,
+                ));
+                assert_eq!(
+                    state.authoring.painted_item("s2").unwrap().rect,
+                    cold.authoring.painted_item("s2").unwrap().rect
+                );
+                assert_eq!(
+                    state.authoring.painted_item("g0").unwrap().title_pill_rect,
+                    cold.authoring.painted_item("g0").unwrap().title_pill_rect
+                );
+                cx.new(|_| ui::Empty)
+            })
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn live_override_across_doc_rev_uses_same_frame_group_titles() {
+        use crate::FormFactor;
+        use crate::edgeless::{DragItemInitial, EdgelessGesture, prepare_edgeless_scene};
+        use blocksuite_playground_doc::{
+            schema::{BlockSpec, SurfaceElementSpec},
+            session::PageDocSession,
+        };
+        use y_octo::{Any, SessionValue};
+
+        let mut session = PageDocSession::new("doc-live-rev", 72).unwrap();
+        session
+            .add_block(
+                "root",
+                BlockSpec::Page {
+                    title: "Live Doc Rev".into(),
+                },
+                None,
+                None,
+                1,
+            )
+            .unwrap();
+        session
+            .add_block("surf", BlockSpec::Surface, Some("root"), None, 2)
+            .unwrap();
+        session
+            .add_surface_element(
+                "surf",
+                "s1",
+                "a1",
+                SurfaceElementSpec::Shape {
+                    shape_type: "rect".into(),
+                    xywh: "[80,100,160,80]".into(),
+                    seed: 1,
+                    filled: true,
+                    text: Some("Member".into()),
+                },
+                3,
+            )
+            .unwrap();
+        session
+            .add_surface_element(
+                "surf",
+                "g0",
+                "a2",
+                SurfaceElementSpec::Group {
+                    seed: 2,
+                    title: "Alpha".into(),
+                    children: vec!["s1".into()],
+                },
+                4,
+            )
+            .unwrap();
+        let snap1 = session.read_page_snapshot().unwrap();
+
+        // Advance doc_rev=2: insert an earlier shape shifting g0's slot and rename g0.
+        session
+            .add_surface_element(
+                "surf",
+                "s0",
+                "a0",
+                SurfaceElementSpec::Shape {
+                    shape_type: "rect".into(),
+                    xywh: "[400,100,80,60]".into(),
+                    seed: 3,
+                    filled: true,
+                    text: None,
+                },
+                5,
+            )
+            .unwrap();
+        session
+            .set_surface_element_field(
+                "surf",
+                "g0",
+                "title",
+                SessionValue::Any(Any::String("Renamed Long Group Title".into())),
+                6,
+            )
+            .unwrap();
+        let snap2 = session.read_page_snapshot().unwrap();
+
+        // Advance doc_rev=3: lock g0 while live override is still active.
+        session
+            .set_surface_element_field(
+                "surf",
+                "g0",
+                "lockedBySelf",
+                SessionValue::Any(Any::True),
+                7,
+            )
+            .unwrap();
+        let snap3 = session.read_page_snapshot().unwrap();
+
+        let platform = HeadlessPlatform::new(640, 480, 1.0);
+        let app = Application::with_platform(platform).run_embedded(|cx| {
+            crate::register_bundled_fonts(cx).unwrap();
+        });
+        app.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                let palette = PlaygroundTheme::Light.palette();
+                let page_titles = BTreeMap::new();
+                let images = HashMap::new();
+                let make_input = |snapshot, doc_rev| EdgelessRenderInput {
+                    snapshot,
+                    doc_rev,
+                    env_rev: 1,
+                    preview_rev: 0,
+                    preedit_nonce: 0,
+                    theme: PlaygroundTheme::Light,
+                    palette: &palette,
+                    page_titles: &page_titles,
+                    images: &images,
+                    pdf_previews: None,
+                    audio_paints: None,
+                    doc_directory: None,
+                    viewport_width: 640.0,
+                    viewport_height: 480.0,
+                    direction: ui::Direction::Ltr,
+                    locale: ui_i18n::Locale::En,
+                    form_factor: FormFactor::Desktop,
+                    utc_offset_minutes: 0,
+                    utc_offset_at: None,
+                    editing_selection: None,
+                    local_collapsed: None,
+                    default_code_line_numbers: None,
+                };
+
+                let mut state = EdgelessCanvasState::new();
+                state.camera.zoom = 1.0;
+                drop(prepare_edgeless_scene(
+                    &mut state,
+                    &make_input(&snap1, 1),
+                    window,
+                ));
+                let s1_item = state.authoring.painted_item("s1").unwrap().clone();
+                state.authoring.selection.insert("g0".into());
+                state.authoring.gesture = Some(EdgelessGesture::DragSelection {
+                    start_world: (0.0, 0.0),
+                    current_world: (24.0, 12.0),
+                    initial: vec![DragItemInitial {
+                        id: s1_item.id,
+                        kind: s1_item.kind,
+                        surface_id: s1_item.surface_id,
+                        rect: s1_item.rect,
+                        rotate_deg: s1_item.rotate_deg,
+                        connector_source: None,
+                        connector_target: None,
+                        connector_label_xywh: None,
+                    }],
+                    shift: false,
+                    alt_clone: false,
+                    pending_dblclick: None,
+                });
+
+                for (rev, snap, expected_title, expected_locked) in [
+                    (2, &snap2, "Renamed Long Group Title", false),
+                    (3, &snap3, "Renamed Long Group Title", true),
+                ] {
+                    let scene = prepare_edgeless_scene(&mut state, &make_input(snap, rev), window);
+                    let meta = scene
+                        .group_titles
+                        .iter()
+                        .find(|m| m.id == "g0")
+                        .expect("same-frame group title meta");
+                    assert_eq!(meta.title, expected_title, "rev={rev}");
+                    assert_eq!(meta.locked, expected_locked, "rev={rev}");
+
+                    let mut cold = EdgelessCanvasState::new();
+                    cold.camera = state.camera;
+                    cold.authoring.selection = state.authoring.selection.clone();
+                    cold.authoring.gesture = state.authoring.gesture.clone();
+                    let cold_scene =
+                        prepare_edgeless_scene(&mut cold, &make_input(snap, rev), window);
+                    assert_eq!(
+                        state.authoring.painted_item("g0").unwrap().title_pill_rect,
+                        cold.authoring.painted_item("g0").unwrap().title_pill_rect,
+                        "rev={rev}: live drag title_pill_rect must match cold build"
+                    );
+                    assert_eq!(
+                        meta.title,
+                        cold_scene
+                            .group_titles
+                            .iter()
+                            .find(|m| m.id == "g0")
+                            .unwrap()
+                            .title,
+                        "rev={rev}"
                     );
                 }
                 cx.new(|_| ui::Empty)

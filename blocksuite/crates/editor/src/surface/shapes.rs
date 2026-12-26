@@ -1,4 +1,4 @@
-use super::{Contour, Edge, P, WorldBounds};
+use super::{Contour, Edge, P};
 use blocksuite_playground_doc::read::{ShapeType, SurfaceShape};
 const K: f64 = 0.5522847498;
 
@@ -25,10 +25,6 @@ pub(super) fn outline(shape: &SurfaceShape) -> Contour {
         }
     };
     contour.mapped(|p| p.add(P(x + inset, y + inset)))
-}
-pub(super) fn box_outline(bounds: WorldBounds, r: f64) -> Contour {
-    let [x, y, w, h] = bounds.xywh;
-    rounded(w, h, r, r).mapped(|p| p.add(P(x, y)))
 }
 pub(super) fn rounded(w: f64, h: f64, rx: f64, ry: f64) -> Contour {
     if rx == 0. || ry == 0. {

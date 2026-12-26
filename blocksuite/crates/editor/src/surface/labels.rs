@@ -7,7 +7,10 @@ use y_octo::{Any, TextDeltaOp};
 
 use crate::{
     PlaygroundTheme,
+    block_flow::{InlineAlign, InlineBaseline, InlineLayout, InlineStyle, layout_inline},
+    edgeless::WorldRect,
     rich_text::{LaidOutRichParagraph, RichParagraph, RichParagraphStyle},
+    theme::FONT_SANS,
 };
 
 use super::{
@@ -238,82 +241,163 @@ pub(super) fn connector(
 }
 
 /// BlockSuite `0.27.5` `gfx/group/src/renderer/consts.ts` (`GROUP_TITLE_*`).
-const GROUP_TITLE_FONT_SIZE: f64 = 12.0;
-const GROUP_TITLE_PADDING_X: f64 = 2.0;
-const GROUP_TITLE_OFFSET: f64 = 4.0;
+pub(crate) const GROUP_TITLE_FONT_SIZE: f32 = 12.0;
+pub(crate) const GROUP_TITLE_PADDING_X: f32 = 2.0;
+pub(crate) const GROUP_TITLE_OFFSET: f32 = 4.0;
 
-pub(super) fn group(
-    item: &mut Item,
-    title: &RichText,
-    b: WorldBounds,
+pub(crate) fn group_title_color(theme: PlaygroundTheme) -> ui::Hsla {
+    super::paint::resolve(theme, &ColorValue::Single("--affine-blue".into()))
+}
+
+fn group_title_line_height(window: &ui::Window) -> f32 {
+    let ts = window.text_system();
+    let mut face = ui::font(FONT_SANS);
+    face.weight = ui::FontWeight(400.0);
+    let id = ts.resolve_font(&face);
+    let size = ui::px(GROUP_TITLE_FONT_SIZE);
+    let ascent = f32::from(ts.ascent(id, size));
+    let descent = f32::from(ts.descent(id, size)).abs();
+    (ascent + descent).max(GROUP_TITLE_FONT_SIZE)
+}
+
+/// Measure screen-space `(untruncated_width_with_padding, line_height)` for a group title at
+/// `12 px` Inter `400` (`gfx/group/src/renderer/utils.ts:18-35`). Returns `None` for empty titles.
+pub(crate) fn measure_group_title_metrics(
+    title: &str,
     theme: PlaygroundTheme,
     window: &ui::Window,
-) {
-    let style = TextStyle {
-        color: &ColorValue::Single("--affine-blue".into()),
-        font: "Inter",
-        size: GROUP_TITLE_FONT_SIZE,
-        weight: "400",
-        slant: "normal",
-        align: TextAlign::Left,
-    };
-    let [x, y, w, _] = b.xywh;
-    if let Some((layout, _)) = style.layout(title, w, theme, window.text_system()) {
-        let width = f64::from(f32::from(layout.size().width));
-        let h = f64::from(f32::from(layout.size().height));
-        let top = y - h - GROUP_TITLE_OFFSET;
-        let title_bound = WorldBounds {
-            xywh: [x, top, width + GROUP_TITLE_PADDING_X * 2.0, h],
-            rotate: 0.,
-        };
-        item.label(Label {
-            layout: Rc::new(layout),
-            origin: P(x + GROUP_TITLE_PADDING_X, top),
-            pill: Some((title_bound, ui::Hsla::transparent_black())),
-        });
+) -> Option<(f32, f32)> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return None;
     }
+    let style = InlineStyle::new(
+        FONT_SANS,
+        GROUP_TITLE_FONT_SIZE,
+        400.0,
+        group_title_color(theme),
+    );
+    let shaped = crate::block_flow::truncate_to_width(window, trimmed, &style, f32::INFINITY);
+    let screen_w = f32::from(shaped.width()) + GROUP_TITLE_PADDING_X * 2.0;
+    let screen_h = group_title_line_height(window);
+    Some((screen_w, screen_h))
+}
+
+/// Single-source world-space title bound for a group at `zoom`
+/// (`gfx/group/src/renderer/utils.ts:29-56`), shared by painting, hit-testing, and avoidance.
+pub(crate) fn group_title_world_rect(
+    group_rect: WorldRect,
+    untruncated_screen_w: f32,
+    screen_h: f32,
+    zoom: f32,
+) -> WorldRect {
+    let inv_zoom = 1.0 / zoom.max(0.1);
+    let world_w = (untruncated_screen_w * inv_zoom).min(group_rect.w.max(0.0));
+    let world_h = screen_h * inv_zoom;
+    let world_gap = GROUP_TITLE_OFFSET * inv_zoom;
+    WorldRect::new(
+        group_rect.x,
+        group_rect.y - world_h - world_gap,
+        world_w,
+        world_h,
+    )
+}
+
+pub(crate) struct GroupTitleLayout {
+    pub(crate) inline: InlineLayout,
+    pub(crate) world_rect: WorldRect,
+}
+
+/// Shape a zoom-invariant single-line group title reusing cached `(untruncated_screen_w, screen_h)`
+/// from `GroupTitleMeta` (`12 px` Inter `400`, `--affine-blue`, `4 px / zoom` above top edge,
+/// single-line ellipsis when wider than `group_rect.w * zoom`).
+pub(crate) fn layout_group_title(
+    title: &str,
+    group_rect: WorldRect,
+    untruncated_screen_w: f32,
+    screen_h: f32,
+    zoom: f32,
+    theme: PlaygroundTheme,
+    window: &ui::Window,
+) -> Option<GroupTitleLayout> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() || untruncated_screen_w <= 0.0 || screen_h <= 0.0 {
+        return None;
+    }
+    let zoom = zoom.max(0.1);
+    let style = InlineStyle::new(
+        FONT_SANS,
+        GROUP_TITLE_FONT_SIZE,
+        400.0,
+        group_title_color(theme),
+    );
+    let max_screen_w = (group_rect.w * zoom).max(0.0);
+    let display = if untruncated_screen_w > max_screen_w {
+        let inner_w = (max_screen_w - GROUP_TITLE_PADDING_X * 2.0).max(0.0);
+        crate::block_flow::truncate_to_width(window, trimmed, &style, inner_w).text
+    } else {
+        trimmed.to_owned().into()
+    };
+    let inline = layout_inline(
+        &display,
+        &style,
+        max_screen_w.max(1.0),
+        screen_h,
+        InlineBaseline::Of(&style),
+        InlineAlign::Left,
+        window,
+    );
+    let world_rect = group_title_world_rect(group_rect, untruncated_screen_w, screen_h, zoom);
+    Some(GroupTitleLayout { inline, world_rect })
 }
 
 #[cfg(test)]
 mod tests {
-    use blocksuite_playground_doc::read::{
-        ColorValue, RichText, ShapeStyle, ShapeType, StrokeStyle, SurfaceElement,
-        SurfaceElementKind, SurfaceShape, TextAlign, VerticalAlign,
-    };
     use ui::{
         AppContext as _, Application, Bounds, HeadlessPlatform, IntoElement, Render, WindowBounds,
         WindowOptions, canvas, div, point, prelude::*, px,
     };
 
-    use crate::{
-        PlaygroundTheme,
-        surface::{SurfaceLayout, layout_surface, paint_surface},
-        theme::register_bundled_fonts,
-    };
+    use crate::{PlaygroundTheme, edgeless::WorldRect, theme::register_bundled_fonts};
 
-    fn plain_text(s: &str) -> RichText {
-        RichText {
-            plain: s.to_owned(),
-            delta: vec![y_octo::TextDeltaOp::Insert {
-                insert: y_octo::TextInsert::Text(s.to_owned()),
-                format: None,
-            }],
-        }
-    }
-
-    struct GroupPreviewView {
-        layout: std::rc::Rc<SurfaceLayout>,
+    struct GroupTitlePreviewView {
+        group_rect: WorldRect,
+        theme: PlaygroundTheme,
         bg: ui::Hsla,
+        last_rect: WorldRect,
     }
 
-    impl Render for GroupPreviewView {
-        fn render(&mut self, _: &mut ui::Window, _: &mut ui::Context<Self>) -> impl IntoElement {
-            let layout = std::rc::Rc::clone(&self.layout);
+    impl Render for GroupTitlePreviewView {
+        fn render(
+            &mut self,
+            window: &mut ui::Window,
+            _: &mut ui::Context<Self>,
+        ) -> impl IntoElement {
+            let (untrunc_w, screen_h) =
+                super::measure_group_title_metrics("Research workflow", self.theme, window)
+                    .expect("metrics");
+            let title = super::layout_group_title(
+                "Research workflow",
+                self.group_rect,
+                untrunc_w,
+                screen_h,
+                1.0,
+                self.theme,
+                window,
+            )
+            .expect("group title layout");
+            let inline = title.inline;
+            let rect = title.world_rect;
+            self.last_rect = rect;
             div().size_full().bg(self.bg).child(
                 canvas(
                     |_, _, _| (),
-                    move |bounds, (), window, cx| {
-                        paint_surface(&layout, bounds, point(px(0.0), px(0.0)), window, cx);
+                    move |_, (), window, cx| {
+                        inline.paint(
+                            point(px(rect.x + super::GROUP_TITLE_PADDING_X), px(rect.y)),
+                            window,
+                            cx,
+                        );
                     },
                 )
                 .size_full(),
@@ -323,50 +407,7 @@ mod tests {
 
     #[test]
     fn group_title_sits_4px_above_top_edge_in_affine_blue_without_pill_fill() {
-        let child = SurfaceElement {
-            id: "s1".into(),
-            index: "a0".into(),
-            hidden: false,
-            locked_by_self: false,
-            seed: 1,
-            rotate: 0.0,
-            props: Default::default(),
-            kind: SurfaceElementKind::Shape(SurfaceShape {
-                shape_type: ShapeType::Rect,
-                shape_style: ShapeStyle::General,
-                xywh: [40.0, 80.0, 220.0, 90.0],
-                radius: 0.1,
-                filled: true,
-                fill_color: ColorValue::Single("--affine-palette-shape-blue".into()),
-                stroke_color: ColorValue::Single("--affine-palette-line-blue".into()),
-                stroke_width: 2.0,
-                stroke_style: StrokeStyle::Solid,
-                roughness: 0.0,
-                text: plain_text("Collect"),
-                color: ColorValue::Single("--affine-text-primary-color".into()),
-                font_family: "Inter".into(),
-                font_size: 16.0,
-                font_weight: "400".into(),
-                font_style: "normal".into(),
-                text_align: TextAlign::Center,
-                text_vertical_align: VerticalAlign::Center,
-                text_display: true,
-                padding: [10.0, 10.0],
-            }),
-        };
-        let grp = SurfaceElement {
-            id: "g1".into(),
-            index: "a1".into(),
-            hidden: false,
-            locked_by_self: false,
-            seed: 2,
-            rotate: 0.0,
-            props: Default::default(),
-            kind: SurfaceElementKind::Group {
-                title: plain_text("Research workflow"),
-                children: vec!["s1".into()],
-            },
-        };
+        let group_rect = WorldRect::new(40.0, 80.0, 220.0, 90.0);
         let mut failures = Vec::new();
         for theme in [PlaygroundTheme::Light, PlaygroundTheme::Dark] {
             let platform = HeadlessPlatform::new(320, 210, 2.0);
@@ -382,16 +423,12 @@ mod tests {
                         ))),
                         ..Default::default()
                     },
-                    |window, cx| {
-                        let layout = std::rc::Rc::new(layout_surface(
-                            &[child.clone(), grp.clone()],
-                            &Default::default(),
+                    |_window, cx| {
+                        cx.new(|_| GroupTitlePreviewView {
+                            group_rect,
                             theme,
-                            window,
-                        ));
-                        cx.new(|_| GroupPreviewView {
-                            layout,
                             bg: theme.palette().background,
+                            last_rect: WorldRect::new(0.0, 0.0, 0.0, 0.0),
                         })
                     },
                 )
@@ -399,55 +436,122 @@ mod tests {
             });
             let hw = platform.windows().pop().unwrap();
             hw.request_frame();
-            app.update(|cx| {
-                win.read_with(cx, |v, _| {
-                    let layout = &v.layout;
-                    let grp_idx = layout
-                        .item_ids()
-                        .position(|id| id == "g1")
-                        .expect("group item");
-                    let painted = layout.painted_item("g1").expect("painted group");
-                    let [gx, gy, _, _] = painted.local_xywh;
-                    let pill = layout.group_pill(grp_idx).expect("group title hit rect");
-                    // Title must sit completely above the group top edge (`gy`) with a 4 px gap.
-                    if (f64::from(f32::from(pill.bottom())) - (gy - 4.0)).abs() >= 0.01 {
-                        failures.push(format!(
-                            "{theme:?}: expected group title bottom at {} (gy - 4), got {}",
-                            gy - 4.0,
-                            f32::from(pill.bottom())
-                        ));
-                    }
-                    if (f64::from(f32::from(pill.left())) - gx).abs() >= 0.01 {
-                        failures.push(format!(
-                            "{theme:?}: expected group title left at {gx}, got {}",
-                            f32::from(pill.left())
-                        ));
-                    }
-                    let label = painted.label.as_ref().expect("group label");
-                    let (_, pill_color) = label.pill.expect("group title hit bound");
-                    if !pill_color.is_transparent() {
-                        failures.push(format!(
-                            "{theme:?}: JS 0.27.5 group title has no background pill fill"
-                        ));
-                    }
-                    if (label.origin.0 - (gx + 2.0)).abs() >= 0.01 {
-                        failures.push(format!(
-                            "{theme:?}: expected 2 px left padding ({}), got {}",
-                            gx + 2.0,
-                            label.origin.0
-                        ));
-                    }
-                    if (label.origin.1 - f64::from(f32::from(pill.top()))).abs() >= 0.01 {
-                        failures.push(format!(
-                            "{theme:?}: origin.y ({}) must align with title_bound top ({})",
-                            label.origin.1,
-                            f32::from(pill.top())
-                        ));
-                    }
-                })
-                .unwrap();
+            let (image, pill) = app.update(|cx| {
+                win.update(cx, |v, w, _| (w.render_to_image().unwrap(), v.last_rect))
+                    .unwrap()
             });
+            if (pill.bottom() - (group_rect.y - super::GROUP_TITLE_OFFSET)).abs() >= 0.01 {
+                failures.push(format!(
+                    "{theme:?}: expected bottom {}, got {}",
+                    group_rect.y - super::GROUP_TITLE_OFFSET,
+                    pill.bottom()
+                ));
+            }
+            if (pill.x - group_rect.x).abs() >= 0.01 {
+                failures.push(format!(
+                    "{theme:?}: expected left {}, got {}",
+                    group_rect.x, pill.x
+                ));
+            }
+            let bg_rgba = ui::Rgba::from(theme.palette().background);
+            let blue_rgba = ui::Rgba::from(super::group_title_color(theme));
+            let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as i32;
+            let (bg_r, bg_g, bg_b) = (to_u8(bg_rgba.r), to_u8(bg_rgba.g), to_u8(bg_rgba.b));
+            let (bl_r, bl_g, bl_b) = (to_u8(blue_rgba.r), to_u8(blue_rgba.g), to_u8(blue_rgba.b));
+            let scale = 2.0_f32;
+            let x0 = (pill.x * scale).floor().max(0.0) as u32;
+            let y0 = (pill.y * scale).floor().max(0.0) as u32;
+            let x1 = ((pill.right() * scale).ceil() as u32).min(image.width());
+            let y1 = ((pill.bottom() * scale).ceil() as u32).min(image.height());
+            let mut best_blue_dist = i32::MAX;
+            let mut bg_matches = 0usize;
+            for py in y0..y1 {
+                for px_x in x0..x1 {
+                    let [r, g, b, _] = image.get_pixel(px_x, py).0;
+                    let bg_dist =
+                        (r as i32 - bg_r).abs() + (g as i32 - bg_g).abs() + (b as i32 - bg_b).abs();
+                    if bg_dist <= 3 {
+                        bg_matches += 1;
+                    } else {
+                        let dist = (r as i32 - bl_r).abs()
+                            + (g as i32 - bl_g).abs()
+                            + (b as i32 - bl_b).abs();
+                        best_blue_dist = best_blue_dist.min(dist);
+                    }
+                }
+            }
+            if best_blue_dist > 30 {
+                failures.push(format!(
+                    "{theme:?}: expected rendered glyph pixels near --affine-blue ({bl_r},{bl_g},{bl_b}), min L1 dist={best_blue_dist}"
+                ));
+            }
+            if bg_matches == 0 {
+                failures.push(format!(
+                    "{theme:?}: expected transparent background pixels matching canvas bg ({bg_r},{bg_g},{bg_b})"
+                ));
+            }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn group_title_zoom_invariance_and_single_line_truncation() {
+        let platform = HeadlessPlatform::new(320, 210, 2.0);
+        let app = Application::with_platform(platform).run_embedded(|cx| {
+            register_bundled_fonts(cx).unwrap();
+        });
+        let narrow = WorldRect::new(40.0, 120.0, 120.0, 80.0);
+        let long_title = "Very long narrow group title that must truncate on one line";
+        app.update(|cx| {
+            let win = cx
+                .open_window(Default::default(), |_, cx| cx.new(|_| ui::Empty))
+                .unwrap();
+            win.update(cx, |_, window, _| {
+                let (untrunc_w, screen_h) =
+                    super::measure_group_title_metrics(long_title, PlaygroundTheme::Light, window)
+                        .expect("metrics");
+                let mut baseline_screen_h = None;
+                for zoom in [0.5_f32, 1.0, 2.0] {
+                    let layout = super::layout_group_title(
+                        long_title,
+                        narrow,
+                        untrunc_w,
+                        screen_h,
+                        zoom,
+                        PlaygroundTheme::Light,
+                        window,
+                    )
+                    .expect("non-empty group title");
+                    let actual_h = layout.world_rect.h * zoom;
+                    let expected_h = *baseline_screen_h.get_or_insert(actual_h);
+                    assert!(
+                        (actual_h - expected_h).abs() < 0.05,
+                        "zoom={zoom}: screen height {actual_h} != {expected_h}"
+                    );
+                    let world_gap = narrow.y - layout.world_rect.bottom();
+                    assert!(
+                        (world_gap - super::GROUP_TITLE_OFFSET / zoom).abs() < 0.05,
+                        "zoom={zoom}: gap {world_gap} != {}",
+                        super::GROUP_TITLE_OFFSET / zoom
+                    );
+                    assert!(
+                        layout.world_rect.w <= narrow.w + 0.01,
+                        "zoom={zoom}: title width {} exceeds group width {}",
+                        layout.world_rect.w,
+                        narrow.w
+                    );
+                    assert_eq!(
+                        layout.inline.line_count, 1,
+                        "zoom={zoom}: group title must stay single-line"
+                    );
+                }
+                assert!(
+                    super::measure_group_title_metrics("   ", PlaygroundTheme::Light, window)
+                        .is_none(),
+                    "blank title must produce None"
+                );
+            })
+            .unwrap();
+        });
     }
 }

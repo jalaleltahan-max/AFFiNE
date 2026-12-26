@@ -24,7 +24,7 @@ fn project_frame_obstacles(
     let mut frames = Vec::new();
     for item in authoring.painted_items.iter() {
         let has_external_title = item.kind == SpatialItemKind::Frame
-            || (item.kind == SpatialItemKind::Group && item.title_pill_rect.is_some());
+            || (item.kind == SpatialItemKind::Group && authoring.is_group_title_visible(&item.id));
         if !has_external_title {
             continue;
         }
@@ -285,7 +285,9 @@ fn connector_avoidance_obstacles(
                 }
             }
             SpatialItemKind::Frame | SpatialItemKind::Group => {
-                if let Some(pill) = item.title_pill_rect {
+                let show_pill = item.kind == SpatialItemKind::Frame
+                    || authoring.is_group_title_visible(&item.id);
+                if show_pill && let Some(pill) = item.title_pill_rect {
                     let tl = camera.world_to_screen(point(px(pill.x), px(pill.y)), origin);
                     let br =
                         camera.world_to_screen(point(px(pill.right()), px(pill.bottom())), origin);

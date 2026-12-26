@@ -157,6 +157,33 @@ impl PreparedEdgelessScene {
                 }
                 PaintItem::Surface(layer, index) => {
                     self.surfaces[layer].paint_item(index, viewport, None, None, None, window, cx);
+                    if let Some(gid) = self.surfaces[layer].group_id(index)
+                        && let Some(meta) = self.group_titles.iter().find(|m| m.id == gid)
+                        && !meta.locked
+                        && meta.untruncated_screen_w > 0.0
+                    {
+                        let [gx, gy, gw, gh] = self.surfaces[layer].item_local_xywh(index);
+                        let rect = WorldRect::new(gx as f32, gy as f32, gw as f32, gh as f32);
+                        if let Some(title) = crate::surface::layout_group_title(
+                            &meta.title,
+                            rect,
+                            meta.untruncated_screen_w,
+                            meta.screen_h,
+                            1.0,
+                            self.theme,
+                            window,
+                        ) && title.world_rect.intersects(visible)
+                        {
+                            title.inline.paint(
+                                point(
+                                    px(title.world_rect.x + crate::surface::GROUP_TITLE_PADDING_X),
+                                    px(title.world_rect.y),
+                                ),
+                                window,
+                                cx,
+                            );
+                        }
+                    }
                     continue;
                 }
                 PaintItem::SurfaceBlock(i) => {
@@ -294,6 +321,121 @@ pub(super) fn paint_frame_title_pills(
                     .title_inline
                     .paint(point(px(pill.x + 4.0), px(pill.y)), window, cx);
             });
+        });
+    }
+}
+
+pub(super) struct PreparedGroupTitle {
+    pub(super) id: String,
+    pub(super) group_rect: WorldRect,
+    pub(super) child_selected: bool,
+    pub(super) layout: Option<crate::surface::GroupTitleLayout>,
+}
+
+pub(super) fn prepare_group_titles(
+    state: &EdgelessCanvasState,
+    surfaces: &[crate::surface::SurfaceLayout],
+    group_titles: &[super::GroupTitleMeta],
+    order: &[PaintItem],
+    editing_label_id: Option<&str>,
+    zoom: f32,
+    theme: crate::PlaygroundTheme,
+    window: &Window,
+) -> Vec<PreparedGroupTitle> {
+    let mut out = Vec::new();
+    for &entry in order {
+        let PaintItem::Surface(l, i) = entry else {
+            continue;
+        };
+        let Some(gid) = surfaces.get(l).and_then(|layout| layout.group_id(i)) else {
+            continue;
+        };
+        let Some(item) = state.authoring.painted_item(gid) else {
+            continue;
+        };
+        let Some(meta) = group_titles.iter().find(|m| m.id == gid) else {
+            continue;
+        };
+        let child_selected = !meta.locked
+            && !state.authoring.selection.contains(gid)
+            && state.authoring.selection_contains_group_child(gid);
+        let layout = (!meta.locked && editing_label_id != Some(gid))
+            .then(|| {
+                crate::surface::layout_group_title(
+                    &meta.title,
+                    item.rect,
+                    meta.untruncated_screen_w,
+                    meta.screen_h,
+                    zoom,
+                    theme,
+                    window,
+                )
+            })
+            .flatten();
+        if !child_selected && layout.is_none() {
+            continue;
+        }
+        out.push(PreparedGroupTitle {
+            id: gid.to_owned(),
+            group_rect: item.rect,
+            child_selected,
+            layout,
+        });
+    }
+    out
+}
+
+/// Paint zoom-invariant Group titles (`12 px / zoom` Inter `400`, `--affine-blue`, `4 px / zoom`
+/// above top edge, single-line ellipsis) and the `#8FD1FF` outline when a direct child is selected
+/// (`gfx/group/src/renderer/element-renderer.ts:26-41`).
+pub(super) fn paint_group_titles(
+    group_titles: &[PreparedGroupTitle],
+    cull_world: WorldRect,
+    inv_zoom: f32,
+    faded_items: &std::collections::HashSet<String>,
+    faded_opacity: f32,
+    window: &mut Window,
+    cx: &mut ui::App,
+) {
+    // `#8FD1FF` child-selected group outline (`element-renderer.ts:36`).
+    let child_selected_outline = ui::Hsla::from(ui::rgb(0x8FD1FF));
+    for group in group_titles {
+        let opacity =
+            (!faded_items.is_empty() && faded_items.contains(&group.id)).then_some(faded_opacity);
+        window.with_element_opacity(opacity, |window| {
+            if group.child_selected && group.group_rect.intersects(cull_world) {
+                let gb = Bounds::new(
+                    point(px(group.group_rect.x), px(group.group_rect.y)),
+                    size(px(group.group_rect.w), px(group.group_rect.h)),
+                );
+                window.paint_quad(ui::quad(
+                    gb,
+                    Corners::default(),
+                    ui::Hsla::transparent_black(),
+                    Edges::all(px(2.0 * inv_zoom)),
+                    child_selected_outline,
+                    BorderStyle::Solid,
+                ));
+            }
+            if let Some(title) = &group.layout
+                && title.world_rect.intersects(cull_world)
+            {
+                let pill = title.world_rect;
+                let title_xform = TransformationMatrix::unit()
+                    .translate(point(ScaledPixels(pill.x), ScaledPixels(pill.y)))
+                    .scale(size(inv_zoom, inv_zoom))
+                    .translate(point(ScaledPixels(-pill.x), ScaledPixels(-pill.y)));
+                window.with_paint_transformation(title_xform, |window| {
+                    title.inline.paint(
+                        point(
+                            px(pill.x + crate::surface::GROUP_TITLE_PADDING_X),
+                            px(pill.y),
+                        ),
+                        window,
+                        cx,
+                    );
+                });
+            }
         });
     }
 }

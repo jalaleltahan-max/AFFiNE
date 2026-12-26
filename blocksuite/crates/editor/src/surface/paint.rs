@@ -296,22 +296,14 @@ pub(super) fn layout_connector(
 }
 
 pub(super) fn layout_group(
-    item: &mut Item,
-    title: &RichText,
-    b: WorldBounds,
-    theme: PlaygroundTheme,
-    window: &Window,
+    _item: &mut Item,
+    _title: &RichText,
+    _b: WorldBounds,
+    _theme: PlaygroundTheme,
+    _window: &Window,
 ) {
-    let palette = theme.palette();
-    item.path(
-        &shapes::box_outline(b, 8.),
-        palette.border,
-        Some(1.),
-        StrokeStyle::Solid,
-        0.,
-        1,
-    );
-    labels::group(item, title, b, theme, window);
+    // Group titles and `#8FD1FF` child-selected outlines paint through the single zoom-invariant
+    // `edgeless::canvas_paint` path (`gfx/group/src/renderer/element-renderer.ts:26-41`).
 }
 
 // Four disjoint rectangles express canvas even-odd clipping with an inner hole.

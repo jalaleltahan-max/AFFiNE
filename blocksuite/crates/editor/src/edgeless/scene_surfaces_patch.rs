@@ -333,6 +333,8 @@ pub(super) fn try_patch_cached_scene_surface_geom(
         texts: cached_scene.texts.clone(),
         surface_blocks: cached_scene.surface_blocks.clone(),
         surfaces: Rc::clone(&cached_scene.surfaces),
+        group_titles: Rc::clone(&cached_scene.group_titles),
+        theme: input.theme,
         order,
     };
     state.prepared_scene = Some(cached_scene);

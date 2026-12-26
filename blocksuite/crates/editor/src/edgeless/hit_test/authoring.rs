@@ -544,6 +544,34 @@ impl EdgelessAuthoringState {
         }
     }
 
+    /// Whether any direct child of `group_id` is currently selected
+    /// (`gfx/group/src/renderer/element-renderer.ts:34`).
+    pub(crate) fn selection_contains_group_child(&self, group_id: &str) -> bool {
+        if self.selection.is_empty() {
+            return false;
+        }
+        self.painted_item(group_id).is_some_and(|group| {
+            group
+                .group_children
+                .iter()
+                .any(|cid| self.selection.contains(cid))
+        })
+    }
+
+    /// Whether `group_id`'s external title is currently visible (unlocked, non-empty, and either
+    /// selected, child-selected, or hovered).
+    pub(crate) fn is_group_title_visible(&self, group_id: &str) -> bool {
+        let Some(item) = self.painted_item(group_id) else {
+            return false;
+        };
+        item.kind == SpatialItemKind::Group
+            && !item.locked
+            && item.title_pill_rect.is_some()
+            && (self.hovered_group() == Some(group_id)
+                || self.selection.contains(group_id)
+                || self.selection_contains_group_child(group_id))
+    }
+
     pub fn single_selected(&self) -> Option<&SpatialItemInfo> {
         if self.selection.len() != 1 {
             return None;

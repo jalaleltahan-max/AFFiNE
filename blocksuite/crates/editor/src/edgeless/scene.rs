@@ -9,7 +9,7 @@ use std::{
 use blocksuite_playground_doc::read::{BlockContent, BlockNode, NoteDisplayMode};
 use ui::Window;
 
-use crate::{block_flow::FlowInput, surface::SurfaceLayout};
+use crate::{PlaygroundTheme, block_flow::FlowInput, surface::SurfaceLayout};
 
 pub(super) use super::scene_headers::frame_child_id_keys;
 use super::scene_headers::{
@@ -48,6 +48,7 @@ pub(super) struct CachedSpatialScene {
     pub(super) base_order: Rc<[PaintItem]>,
     pub(super) painted_items: Rc<[SpatialItemInfo]>,
     pub(super) painted_index_by_id: Rc<HashMap<String, usize>>,
+    pub(super) group_titles: Rc<[super::scene_surfaces::GroupTitleMeta]>,
     pub(super) has_groups: bool,
     pub(super) has_surface_ref: bool,
 }
@@ -58,6 +59,8 @@ pub struct PreparedEdgelessScene {
     pub(super) texts: SharedSlice<PaintEdgelessText>,
     pub(super) surface_blocks: SharedSlice<PaintSurfaceBlock>,
     pub(super) surfaces: Rc<[SurfaceLayout]>,
+    pub(super) group_titles: Rc<[super::scene_surfaces::GroupTitleMeta]>,
+    pub(super) theme: PlaygroundTheme,
     pub(super) order: Rc<[PaintItem]>,
 }
 
@@ -230,28 +233,37 @@ fn try_reuse_cached_scene(
     let mut cached = state.prepared_scene.take()?;
     sync_cached_note_selection(state, &mut cached, input, window, key);
     if !has_live {
-        if cached.key.zoom_bits != key.zoom_bits && !cached.frames.is_empty() {
+        if cached.key.zoom_bits != key.zoom_bits && (!cached.frames.is_empty() || cached.has_groups)
+        {
             cached.painted_items = empty_painted_items();
-            let mut new_frames = Vec::with_capacity(cached.frames.len());
-            if let Some(root) = &input.snapshot.root {
-                for_each_spatial_frame(root, |c, t, r| {
-                    new_frames.push(prepare_paint_frame(
-                        &mut state.frame_headers,
-                        c,
-                        t,
-                        r,
-                        zoom,
-                        input,
-                        window,
-                    ));
-                });
-                apply_nested_frame_title_offsets(&mut new_frames, zoom);
-            }
-            let Some((items, idx)) = update_cached_frame_pills_for_zoom(state, &new_frames) else {
+            let new_frames = if !cached.frames.is_empty() {
+                let mut rebuilt = Vec::with_capacity(cached.frames.len());
+                if let Some(root) = &input.snapshot.root {
+                    for_each_spatial_frame(root, |c, t, r| {
+                        rebuilt.push(prepare_paint_frame(
+                            &mut state.frame_headers,
+                            c,
+                            t,
+                            r,
+                            zoom,
+                            input,
+                            window,
+                        ));
+                    });
+                    apply_nested_frame_title_offsets(&mut rebuilt, zoom);
+                }
+                Some(rebuilt)
+            } else {
+                None
+            };
+            let frames_slice = new_frames.as_deref().unwrap_or(&cached.frames);
+            let Some((items, idx)) = update_cached_frame_pills_for_zoom(state, frames_slice) else {
                 state.prepared_scene = Some(cached);
                 return None;
             };
-            cached.frames = SharedSlice::from(new_frames);
+            if let Some(rebuilt) = new_frames {
+                cached.frames = SharedSlice::from(rebuilt);
+            }
             (cached.painted_items, cached.painted_index_by_id) = (items, idx);
         }
         cached.key.zoom_bits = key.zoom_bits;
@@ -286,6 +298,8 @@ fn try_reuse_cached_scene(
             texts: cached.texts.clone(),
             surface_blocks: cached.surface_blocks.clone(),
             surfaces: Rc::clone(&cached.surfaces),
+            group_titles: Rc::clone(&cached.group_titles),
+            theme: input.theme,
             order,
         };
         state.prepared_scene = Some(cached);
@@ -431,6 +445,8 @@ fn try_reuse_cached_scene(
         texts: p_texts.map_or_else(|| cached.texts.clone(), SharedSlice::from),
         surface_blocks: p_blocks.map_or_else(|| cached.surface_blocks.clone(), SharedSlice::from),
         surfaces: resolved.layouts,
+        group_titles: resolved.group_titles,
+        theme: input.theme,
         order,
     };
     state.prepared_scene = Some(cached);
@@ -727,6 +743,7 @@ pub fn prepare_edgeless_scene(
             base_order: Rc::clone(&resolved.base_order),
             painted_items: Rc::clone(&resolved.painted_items),
             painted_index_by_id: Rc::clone(&resolved.painted_index_by_id),
+            group_titles: Rc::clone(&resolved.group_titles),
             has_groups: resolved.has_groups,
             has_surface_ref,
         });
@@ -747,6 +764,8 @@ pub fn prepare_edgeless_scene(
         texts,
         surface_blocks,
         surfaces: resolved.layouts,
+        group_titles: resolved.group_titles,
+        theme: input.theme,
         order,
     }
 }

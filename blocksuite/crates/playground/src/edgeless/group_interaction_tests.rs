@@ -5,7 +5,7 @@ use super::{
 };
 
 #[test]
-fn group_title_and_intersecting_empty_frame_select_without_capturing_filled_frames() {
+fn group_title_hover_select_and_frame_marquee_selection() {
     let (_, app, win, hw) = start_edgeless_toolbar_view();
     app.update(|cx| {
         win.update(cx, |v, w, cx| {
@@ -142,4 +142,235 @@ fn group_title_and_intersecting_empty_frame_select_without_capturing_filled_fram
     .unwrap();
     frame(&app, win, &hw);
     save_evidence(&app, win, "r30-group-hover-dark.png");
+}
+
+#[test]
+fn group_title_zoom_invariance_truncation_visibility_and_toolbar_avoidance() {
+    use blocksuite_playground_doc::schema::SurfaceElementSpec;
+    use y_octo::{Any, SessionValue};
+
+    let (_, app, win, hw) = start_edgeless_toolbar_view();
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            v.edit_document(cx, |doc| {
+                let page = doc.workspace.ensure_page(crate::HOME_PAGE_ID).unwrap();
+                page.add_surface_element(
+                    "surf",
+                    "shape-narrow",
+                    "z1",
+                    SurfaceElementSpec::Shape {
+                        shape_type: "rect".into(),
+                        xywh: "[480,320,96,72]".into(),
+                        seed: 91,
+                        filled: true,
+                        text: Some("Item".into()),
+                    },
+                    900,
+                )
+                .unwrap();
+                page.add_surface_element(
+                    "surf",
+                    "group-narrow",
+                    "z2",
+                    SurfaceElementSpec::Group {
+                        seed: 92,
+                        title: "Very long narrow group title for zoom truncation check".into(),
+                        children: vec!["shape-narrow".into()],
+                    },
+                    901,
+                )
+                .unwrap();
+            });
+        })
+    })
+    .unwrap();
+    frame(&app, win, &hw);
+
+    let mut baseline_screen_h = None;
+    for (zoom, tag) in [(0.5_f32, "z50"), (1.0, "z100"), (2.0, "z200")] {
+        app.update(|cx| {
+            win.update(cx, |v, w, cx| {
+                v.set_theme(blocksuite_editor::PlaygroundTheme::Light, cx);
+                let vp = w.viewport_size();
+                let pan_x = 528.0 - f32::from(vp.width) / (2.0 * zoom);
+                let pan_y = 356.0 - f32::from(vp.height) / (2.0 * zoom);
+                v.set_edgeless_camera(pan_x, pan_y, zoom, cx);
+                v.edgeless_set_selection(["group-narrow".into()], cx);
+            })
+        })
+        .unwrap();
+        frame(&app, win, &hw);
+
+        let title_click = app
+            .update(|cx| {
+                win.update(cx, |v, w, _| {
+                    let group = v.edgeless.authoring.single_selected().unwrap();
+                    assert_eq!(group.id, "group-narrow");
+                    let rect = group.rect;
+                    let pill = group
+                        .title_pill_rect
+                        .expect("unlocked group must have title_pill_rect");
+                    assert!(
+                        pill.w <= rect.w + 0.01,
+                        "{tag}: title width {} exceeds group width {}",
+                        pill.w,
+                        rect.w
+                    );
+                    let gap = rect.y - pill.bottom();
+                    assert!(
+                        (gap - 4.0 / zoom).abs() < 0.05,
+                        "{tag}: world gap {gap} != {}",
+                        4.0 / zoom
+                    );
+                    let screen_h = pill.h * zoom;
+                    let expected_h = *baseline_screen_h.get_or_insert(screen_h);
+                    assert!(
+                        (screen_h - expected_h).abs() < 0.5,
+                        "{tag}: screen height {screen_h} drifted from {expected_h}"
+                    );
+                    let tl = pointer(v, w, (pill.x, pill.y));
+                    let br = pointer(v, w, (pill.right(), pill.bottom()));
+                    let tb = w
+                        .frame_snapshot()
+                        .elements
+                        .get("chrome.edgeless_element_toolbar")
+                        .expect("element toolbar must be visible for selected group");
+                    let overlap_x = tb.bounds.x < f32::from(br.x)
+                        && tb.bounds.x + tb.bounds.width > f32::from(tl.x);
+                    let overlap_y = tb.bounds.y < f32::from(br.y)
+                        && tb.bounds.y + tb.bounds.height > f32::from(tl.y);
+                    assert!(
+                        !(overlap_x && overlap_y),
+                        "{tag}: toolbar {:?} overlaps group title ({tl:?}..{br:?})",
+                        tb.bounds
+                    );
+                    pointer(v, w, pill.center())
+                })
+            })
+            .unwrap();
+        save_evidence(&app, win, &format!("w18f-group-{tag}-light.png"));
+
+        app.update(|cx| {
+            win.update(cx, |v, _, cx| {
+                v.set_theme(blocksuite_editor::PlaygroundTheme::Dark, cx);
+            })
+        })
+        .unwrap();
+        frame(&app, win, &hw);
+        save_evidence(&app, win, &format!("w18f-group-{tag}-dark.png"));
+
+        // Clicking the zoomed title rect from idle selects the group.
+        app.update(|cx| {
+            win.update(cx, |v, w, cx| {
+                v.set_theme(blocksuite_editor::PlaygroundTheme::Light, cx);
+                v.edgeless_set_selection([], cx);
+                v.on_edgeless_left_down(&press(title_click, 1), w, cx);
+                v.on_edgeless_left_up(&release(title_click), w, cx);
+                assert_eq!(
+                    v.edgeless.authoring.selection.first().map(String::as_str),
+                    Some("group-narrow"),
+                    "{tag}: clicking title_pill center must select group-narrow"
+                );
+            })
+        })
+        .unwrap();
+    }
+
+    // Idle hides the title; selecting a child shows it (`element-renderer.ts:34-40`).
+    let title_box = app
+        .update(|cx| {
+            win.update(cx, |v, w, cx| {
+                let vp = w.viewport_size();
+                v.set_edgeless_camera(
+                    528.0 - f32::from(vp.width) * 0.5,
+                    356.0 - f32::from(vp.height) * 0.5,
+                    1.0,
+                    cx,
+                );
+                v.edgeless_set_selection(["group-narrow".into()], cx);
+            })
+        })
+        .unwrap();
+    let _ = title_box;
+    frame(&app, win, &hw);
+    let (crop_x, crop_y, crop_w, crop_h) = app
+        .update(|cx| {
+            win.update(cx, |v, w, _| {
+                let pill = v
+                    .edgeless
+                    .authoring
+                    .single_selected()
+                    .unwrap()
+                    .title_pill_rect
+                    .unwrap();
+                let tl = pointer(v, w, (pill.x, pill.y));
+                let br = pointer(v, w, (pill.right(), pill.bottom()));
+                (
+                    f32::from(tl.x).floor().max(0.0) as u32,
+                    f32::from(tl.y).floor().max(0.0) as u32,
+                    (f32::from(br.x) - f32::from(tl.x)).ceil().max(4.0) as u32,
+                    (f32::from(br.y) - f32::from(tl.y)).ceil().max(4.0) as u32,
+                )
+            })
+        })
+        .unwrap();
+    let capture_title = || {
+        frame(&app, win, &hw);
+        app.update(|cx| {
+            win.update(cx, |_, w, _| {
+                let image = w.render_to_image().unwrap();
+                image::imageops::crop_imm(&image, crop_x, crop_y, crop_w, crop_h).to_image()
+            })
+        })
+        .unwrap()
+    };
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            v.edgeless_set_selection([], cx);
+            v.edgeless.authoring.hovered_item = None;
+        })
+    })
+    .unwrap();
+    let idle_pixels = capture_title();
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            v.edgeless_set_selection(["shape-narrow".into()], cx);
+        })
+    })
+    .unwrap();
+    let child_selected_pixels = capture_title();
+    assert_ne!(
+        idle_pixels, child_selected_pixels,
+        "selecting a child of a group must reveal the group title"
+    );
+
+    // Locking a group hides its title (`group.ts:108-110`).
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            v.edit_document(cx, |doc| {
+                let page = doc.workspace.ensure_page(crate::HOME_PAGE_ID).unwrap();
+                page.set_surface_element_field(
+                    "surf",
+                    "group-narrow",
+                    "lockedBySelf",
+                    SessionValue::Any(Any::True),
+                    902,
+                )
+                .unwrap();
+            });
+            v.edgeless_set_selection(["group-narrow".into()], cx);
+        })
+    })
+    .unwrap();
+    frame(&app, win, &hw);
+    app.update(|cx| {
+        win.update(cx, |v, _, _| {
+            let group = v.edgeless.authoring.single_selected().unwrap();
+            assert!(
+                group.title_pill_rect.is_none(),
+                "locked group must hide its title pill"
+            );
+        })
+    })
+    .unwrap();
 }

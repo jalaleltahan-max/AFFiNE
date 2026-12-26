@@ -95,11 +95,6 @@ impl SurfaceLayout {
             .group
             .then_some(self.items[index].id.as_ref())
     }
-    pub(crate) fn group_pill(&self, index: usize) -> Option<Bounds<Pixels>> {
-        let item = &self.items[index];
-        let pill = item.label.as_ref()?.pill.as_ref()?.0.ui();
-        Some(item.transform.map_bounds_pixels(pill))
-    }
     pub(crate) fn item_polyline(&self, index: usize) -> &[(f32, f32)] {
         &self.items[index].polyline
     }

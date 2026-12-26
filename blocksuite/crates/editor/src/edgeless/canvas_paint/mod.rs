@@ -17,6 +17,7 @@ use super::{
     canvas::{PaintFrame, PaintNote, SyncedDocCard},
     canvas_caption_shift, prepare_edgeless_scene,
     remote_presence::build_remote_presence_overlay_with_lookup,
+    scene_surfaces::GroupTitleMeta,
     world_rect,
 };
 
@@ -91,6 +92,8 @@ pub fn build_edgeless_layer_prepared(
         texts,
         surface_blocks,
         surfaces,
+        group_titles,
+        theme: _,
         order,
     } = prepared;
     if let Some(EdgelessInlineEdit::Label(editor)) = &mut state.authoring.inline_edit
@@ -108,6 +111,7 @@ pub fn build_edgeless_layer_prepared(
             48.0,
         );
         state.camera_initialized = true;
+        super::scene_surfaces::sync_group_title_pills_for_zoom(state);
     }
 
     let camera = state.camera;
@@ -233,6 +237,7 @@ pub fn build_edgeless_layer_prepared(
         mindmap_branch,
         faded_items,
         faded_opacity,
+        prepared_group_titles,
     ) = if capturing {
         (
             None,
@@ -246,6 +251,7 @@ pub fn build_edgeless_layer_prepared(
             None,
             std::collections::HashSet::new(),
             super::eraser::ERASE_TARGET_OPACITY,
+            Vec::new(),
         )
     } else {
         let hovered = super::hovered_frame_for_drag(
@@ -367,6 +373,16 @@ pub fn build_edgeless_layer_prepared(
             ),
             _ => (std::collections::HashSet::new(), 1.0),
         };
+        let prepared_group_titles = spatial_items::prepare_group_titles(
+            state,
+            &surfaces,
+            &group_titles,
+            &order,
+            label_id.as_deref(),
+            camera.zoom,
+            theme,
+            window,
+        );
         (
             hovered,
             remote,
@@ -379,6 +395,7 @@ pub fn build_edgeless_layer_prepared(
             branch,
             faded_items,
             faded_opacity,
+            prepared_group_titles,
         )
     };
 
@@ -702,6 +719,15 @@ pub fn build_edgeless_layer_prepared(
                         frame_border_active,
                         hovered_frame_id.as_deref(),
                         editing_label_id.as_deref(),
+                        &faded_items,
+                        faded_opacity,
+                        window,
+                        cx,
+                    );
+                    spatial_items::paint_group_titles(
+                        &prepared_group_titles,
+                        cull_world,
+                        1.0 / camera.zoom.max(0.1),
                         &faded_items,
                         faded_opacity,
                         window,
